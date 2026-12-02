@@ -2,41 +2,35 @@
 """
 Binday for Mattermost: command line and shared core
 
+Binday only ever removes files. It never deletes a message, a channel or a user: conversations
+keep all their text and lose only their attachments.
+
 Core (used by both this CLI and gui.py):
-  Session  - Postgres, the data directory (a mounted volume) and mmctl, all from inside the Binday container.
+  Session  - Postgres and the data directory (a volume mounted into the Binday container).
   scan()   - dry run: returns a plan, a list of items with file paths and sizes.
-  apply()  - deletes exactly the items in a plan, re-checking each one first.
+  apply()  - removes exactly the files in a plan, re-checking each item first.
 
 Item kinds:
-  channel - archived channel     -> `mmctl channel delete`, then remove its files
-  dm      - deactivated user's DM -> `mmctl post delete --permanent` for every post, then remove leftover files
-            (Mattermost refuses to delete DM channels, so the empty conversation stays)
-  deleted - message a user deleted (Mattermost only marks it) -> `mmctl post delete --permanent`
-            (Mattermost removes its files and FileInfo rows itself)
+  channel - files posted in an archived channel     \\  mark their FileInfo rows deleted (Mattermost then
+  dm      - files in a DM with a deactivated user    > stops showing the attachment), then remove the files.
+  deleted - files of a message a user deleted       /  The messages themselves stay.
   orphan  - FileInfo row whose post is gone, or an attachment removed by an edit that no
             version of the message still uses -> delete files, then the FileInfo row
   upload  - resumable upload untouched for a week -> delete the partial file and its UploadSessions row
   untracked - file in an attachment folder that no FileInfo or upload row points at -> delete it
   emoji   - image Mattermost kept (renamed image_deleted) when a custom emoji was deleted -> delete it
-Database tidy (no files; the space comes back with VACUUM):
-  history - old versions of edited messages (Posts rows with an OriginalId)
-  jobs    - finished Jobs rows older than 30 days (the same query as Mattermost's own, off-by-default, cleanup)
-  links   - link-preview cache (LinkMetadata) for messages older than 30 days; Mattermost refetches on a miss
 """
 
 import argparse
-import json
 import logging
 import posixpath
 import os
-import shlex
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlparse
 from typing import Callable, Dict, List, Optional, Sequence, Set
 
 import psycopg2
@@ -45,17 +39,15 @@ import psycopg2.extensions
 logger = logging.getLogger("binday")
 LOG_DIR = Path(os.environ.get("BINDAY_HOME") or Path.home() / ".binday")  # logs (the image sets /binday)
 
-KINDS = ("channel", "dm", "deleted", "orphan", "upload", "untracked", "emoji", "history", "jobs", "links")
+KINDS = ("channel", "dm", "deleted", "orphan", "upload", "untracked", "emoji")
 KIND_LABELS = {"channel": "Archived channel", "dm": "Deactivated user DM", "deleted": "Deleted message",
                "orphan": "Orphaned file", "upload": "Abandoned upload", "untracked": "Untracked file",
-               "emoji": "Deleted emoji image", "history": "Edit history", "jobs": "Old job records",
-               "links": "Link preview cache"}
-TIDY = {"history", "jobs", "links"}  # database rows only, no files
+               "emoji": "Deleted emoji image"}
+PRUNE = {"channel", "dm", "deleted"}  # attachments of messages that stay: hide the FileInfo rows, remove the files
 DAY_MS = 86_400_000
 STALE_MS = DAY_MS        # untracked files younger than this may still be in flight
 UPLOAD_STALE_MS = 7 * DAY_MS  # upload sessions never expire, so a paused upload may resume days later
-KEEP_MS = 30 * DAY_MS    # job records and link previews newer than this are kept
-OPTIONAL_TABLES = ("uploadsessions", "emoji", "jobs", "linkmetadata", "bots")
+OPTIONAL_TABLES = ("uploadsessions", "emoji", "bots", "teams")
 
 
 def _now_ms(sess=None) -> int:
@@ -88,15 +80,11 @@ def format_bytes(size: float) -> str:
 class Settings:
     data_dir: str = "/mattermost/data"   # Mattermost's data directory, mounted into this container
     pg: str = ""                  # libpq DSN or postgres:// URL (the same one Mattermost uses works)
-    mm_server: Optional[str] = None  # only needed when mmctl's local mode isn't available
-    mm_token: Optional[str] = None
-    mm_profile: str = "local"
 
     @classmethod
     def from_env(cls) -> "Settings":
         e = os.environ.get
-        return cls(data_dir=e("BINDAY_DATA_DIR") or "/mattermost/data", pg=e("BINDAY_DATABASE_URL") or "",
-                   mm_server=e("BINDAY_MM_URL") or None, mm_token=e("BINDAY_MM_TOKEN") or None)
+        return cls(data_dir=e("BINDAY_DATA_DIR") or "/mattermost/data", pg=e("BINDAY_DATABASE_URL") or "")
 
     def db_label(self) -> str:
         """user@host:port/dbname, never the password."""
@@ -122,69 +110,32 @@ class LocalFS:
 
 
 class Session:
-    def __init__(self, settings: Settings, parts=("db", "mmctl")):
-        """Connect the given parts. Files and mmctl are local to the container; only the database connects."""
+    def __init__(self, settings: Settings, db: bool = True):
+        """Files are local to the container; only the database connects."""
         self.s = settings
         self.errors: List[str] = []
         self.fs = LocalFS
         self.conn = self.cur = None
-        self._local: Optional[bool] = None
         self._cols: Dict[str, List[str]] = {}
-        try:
-            if "db" in parts:
+        if db:
+            try:
                 self._connect_db()
-            if "mmctl" in parts and settings.mm_server and settings.mm_token:
-                self.login_mmctl(allow_fail=True)
-        except Exception:
-            self.close()
-            raise
+            except Exception:
+                self.close()
+                raise
 
     def _connect_db(self):
         pg = psycopg2.extensions.parse_dsn(self.s.pg)
         pg.setdefault("connect_timeout", 15)
         self.conn = psycopg2.connect(**pg)
-        self.conn.autocommit = True  # needed for VACUUM; every DELETE commits immediately
+        self.conn.autocommit = True  # every statement commits at once
         self.cur = self.conn.cursor()
         self.schema, self.t = detect_mm_tables(self.cur)
-
-    def login_mmctl(self, allow_fail=False):
-        s = self.s
-        # mmctl takes the server URL as a positional argument (there is no --server flag)
-        return self.mmctl("auth", "login", s.mm_server, "--name", s.mm_profile,
-                          "--access-token", s.mm_token, allow_fail=allow_fail)
 
     # -- helpers
     def error(self, msg: str) -> None:
         self.errors.append(msg)
         logger.error(msg)
-
-    def run(self, cmd: Sequence[str], allow_fail: bool = False) -> str:
-        try:
-            p = subprocess.run(list(cmd), capture_output=True, text=True, errors="replace")
-        except FileNotFoundError:
-            if allow_fail:
-                return ""
-            raise RuntimeError(f"Command not found: {cmd[0]}")
-        if p.returncode != 0 and not allow_fail:
-            raise RuntimeError(f"Command failed ({p.returncode}): {shlex.join(cmd)}\nSTDERR: {p.stderr.strip()}")
-        return p.stdout.strip()
-
-    @property
-    def local(self) -> bool:
-        """Whether mmctl's local mode works (Mattermost's EnableLocalMode, its socket shared into this container).
-        Tried once with a real call, then every mmctl command uses it: local mode needs no login and
-        skips the API's EnableAPIChannelDeletion/EnableAPIPostDeletion checks."""
-        if self._local is None:
-            try:
-                self.run(["mmctl", "--local", "config", "get", "ServiceSettings.EnableLocalMode", "--json"])
-                self._local = True
-            except Exception:
-                self._local = False
-        return self._local
-
-    def mmctl(self, *args: str, allow_fail: bool = False) -> str:
-        local = ["--local"] if args[:2] != ("auth", "login") and self.local else []
-        return self.run(["mmctl", *local, *args], allow_fail=allow_fail)
 
     def q(self, table: str) -> str:
         """Quoted schema.table for a logical table name (fileinfo/posts/channels/users)."""
@@ -234,28 +185,7 @@ def _short(e: Exception) -> str:
     msg = str(e).strip() or type(e).__name__
     if "FATAL:" in msg:  # PostgreSQL puts the reason after FATAL:, behind a long "connection to ... failed" prefix
         return msg.split("FATAL:", 1)[1].strip().splitlines()[0]
-    lines = [l.strip() for l in msg.splitlines() if l.strip()]
-    for l in lines:  # prefer mmctl's / the remote command's own message over the command line
-        if l.startswith(("Error:", "STDERR:", "FATAL:", "*")):
-            return l.split(":", 1)[-1].strip() if l.startswith("STDERR:") else l
-    return lines[0]
-
-
-def check_data_dir(s: Settings) -> List[tuple]:
-    """The data directory is mounted, and Binday may delete in it (same owner as Mattermost's files)."""
-    d = s.data_dir
-    if not os.path.isdir(d):
-        return [(False, "Data directory not found", f"Nothing mounted at {d}. Mount Mattermost's data volume there, "
-                                                    "or set BINDAY_DATA_DIR")]
-    sess = Session(s, parts=())
-    rows = [(True, "Data directory found", f"{d} · {format_bytes(storage_usage(sess))} in use")]
-    if os.access(d, os.W_OK):
-        rows.append((True, "Files can be deleted", f"Binday runs as {_uid()}, like Mattermost"))
-    else:
-        st = os.stat(d)
-        rows.append((False, "Files can't be deleted", f"Binday runs as {_uid()} but the files belong to "
-                                                      f"{st.st_uid}:{st.st_gid}. Set user: \"{st.st_uid}:{st.st_gid}\" for Binday"))
-    return rows
+    return msg.splitlines()[0].strip()
 
 
 def _uid() -> str:
@@ -263,8 +193,20 @@ def _uid() -> str:
 
 
 def test_files(s: Settings) -> List[tuple]:
+    """The data directory is mounted, and Binday may delete in it (same owner as Mattermost's files)."""
+    d = s.data_dir
     try:
-        return check_data_dir(s)
+        if not os.path.isdir(d):
+            return [(False, "Data directory not found", f"Nothing mounted at {d}. Mount Mattermost's data volume there, "
+                                                        "or set BINDAY_DATA_DIR")]
+        rows = [(True, "Data directory found", f"{d} · {format_bytes(storage_usage(Session(s, db=False)))} in use")]
+        if os.access(d, os.W_OK):
+            rows.append((True, "Files can be deleted", f"Binday runs as {_uid()}, like Mattermost"))
+        else:
+            st = os.stat(d)
+            rows.append((False, "Files can't be deleted", f"Binday runs as {_uid()} but the files belong to "
+                                                          f"{st.st_uid}:{st.st_gid}. Set user: \"{st.st_uid}:{st.st_gid}\" for Binday"))
+        return rows
     except Exception as e:
         return [(False, "Data directory check failed", _short(e))]
 
@@ -274,7 +216,7 @@ def test_database(s: Settings) -> List[tuple]:
     if not s.pg:
         return [(False, "No database configured", "Set BINDAY_DATABASE_URL, e.g. Mattermost's own MM_SQLSETTINGS_DATASOURCE")]
     try:
-        sess = Session(s, parts=("db",))
+        sess = Session(s)
     except Exception as e:
         return [(False, "Couldn't reach the database", _short(e))]
     try:
@@ -288,116 +230,38 @@ def test_database(s: Settings) -> List[tuple]:
         sess.close()
 
 
-def test_mmctl(s: Settings) -> List[tuple]:
-    """mmctl is there, reaches Mattermost (local socket or a login), and may delete."""
-    sess = Session(s, parts=())
-    try:
-        version = sess.run(["mmctl", "version"])
-    except Exception as e:
-        return [(False, "mmctl not found" if "not found" in str(e) else "mmctl doesn't run", _short(e))]
-    vline = next((l.strip() for l in version.splitlines() if "Version" in l), version.splitlines()[0] if version else "")
-    rows = []
-    if s.mm_server and s.mm_token:
-        try:
-            sess.login_mmctl()
-            rows.append((True, "mmctl logged in", s.mm_server))
-        except Exception as e:
-            return [(False, "mmctl login failed", _short(e))]
-    try:
-        teams = mmctl_team_names(sess)
-    except Exception as e:
-        return rows + [(False, "mmctl can't reach Mattermost",
-                        "Share Mattermost's local-mode socket with Binday, or set BINDAY_MM_URL and BINDAY_MM_TOKEN"
-                        if not (s.mm_server and s.mm_token) else _short(e))]
-    how = "local mode (socket)" if sess.local else "logged in"
-    rows.append((True, "mmctl works", f"{how} · {len(teams)} teams · {' '.join(vline.split())[:40]}"))
-    enabled = channel_deletion_enabled(sess)
-    rows.append((True, "Channel deletion is on", "local mode" if sess.local else "EnableAPIChannelDeletion = true") if enabled else
-                (None, "Channel deletion is off", "Archived channels can be scanned but not deleted"))
-    problem = post_deletion_problem(sess)
-    if problem:
-        rows.append((None, POST_DELETION_TITLE, problem))
-    return rows
-
-
-# --------------------------------------------------------------------------- mmctl queries
-
-def channel_deletion_enabled(sess: Session) -> Optional[bool]:
-    if sess.local:  # local mode skips the API's EnableAPIChannelDeletion check
-        return True
-    return config_enabled(sess, "ServiceSettings.EnableAPIChannelDeletion")
-
-
-POST_DELETION_TITLE = "Permanent post deletion unavailable"
-
-
-def post_deletion_problem(sess: Session) -> Optional[str]:
-    """Why deleted messages and DMs can't be purged, or None if they can. `mmctl post delete --permanent`
-    only exists from Mattermost 10.2; through the API it also needs EnableAPIPostDeletion (local mode skips that)."""
-    if "--permanent" not in sess.mmctl("post", "delete", "--help", allow_fail=True):
-        return "This mmctl can't delete posts permanently (mmctl 10.2 or later is needed)"
-    if sess.local or config_enabled(sess, "ServiceSettings.EnableAPIPostDeletion"):
-        return None
-    return "Deleted messages and DMs need ServiceSettings.EnableAPIPostDeletion = true (or mmctl local mode)"
-
-
-def config_enabled(sess: Session, key: str) -> Optional[bool]:
-    out = sess.mmctl("config", "get", key, "--json", allow_fail=True).strip()
-    for line in [out] + list(reversed(out.splitlines())):
-        line = line.strip()
-        if line.lower() in ("true", "false"):
-            return line.lower() == "true"
-        try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        val = data.get(key, data.get("value")) if isinstance(data, dict) else data
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, str):
-            return val.lower() == "true"
-    return None
-
-
-def site_name(sess: Session) -> str:
-    """Host of Mattermost's SiteURL, to name the server on screen; "Mattermost" when it isn't set."""
-    try:
-        return urlparse(json.loads(sess.mmctl("config", "get", "ServiceSettings.SiteURL", "--json"))).hostname or "Mattermost"
-    except Exception:
-        return "Mattermost"
-
-
-def mmctl_team_names(sess: Session) -> List[str]:
-    return [t["name"] for t in (json.loads(sess.mmctl("team", "list", "--json") or "[]") or []) if t.get("name")]
-
-
-def mmctl_archived_channels(sess: Session, team: str) -> List[Dict]:
-    out = []
-    for ch in (json.loads(sess.mmctl("channel", "list", team, "--json") or "[]") or []):
-        try:
-            if int(ch.get("delete_at", ch.get("deleteAt", ch.get("DeleteAt", 0))) or 0) != 0:
-                out.append(ch)
-        except (TypeError, ValueError):
-            pass
-    return out
-
-
 def storage_usage(sess: Session) -> int:
     try:
-        return int(sess.run(["du", "-sb", sess.s.data_dir]).split()[0])
+        out = subprocess.run(["du", "-sb", sess.s.data_dir], capture_output=True, text=True, check=True).stdout
+        return int(out.split()[0])
     except Exception:
         return 0
 
 
 # --------------------------------------------------------------------------- DB queries
 
-def channel_file_paths(sess: Session, channel_id: str) -> List[str]:
+def archived_channels(sess: Session) -> List[Dict]:
+    """Archived public and private channels, with their team's name."""
+    c = "channels"
+    team, join = "''", ""
+    if "teams" in sess.t:
+        tm = "teams"
+        team = f"coalesce(t.{sess.col(tm, 'Name')}, '')"
+        join = f" LEFT JOIN {sess.q(tm)} t ON t.{sess.col(tm, 'Id')} = c.{sess.col(c, 'TeamId')}"
+    sess.cur.execute(f"SELECT c.{sess.col(c, 'Id')}, coalesce(nullif(c.{sess.col(c, 'DisplayName')}, ''), c.{sess.col(c, 'Name')}), "
+                     f"{team} FROM {sess.q(c)} c{join} WHERE c.{sess.col(c, 'DeleteAt')} > 0 AND c.{sess.col(c, 'Type')} IN ('O', 'P') "
+                     f"ORDER BY 3, 2")
+    return [{"id": r[0], "name": r[1], "team": r[2]} for r in sess.cur.fetchall()]
+
+
+def channel_files(sess: Session, channel_id: str) -> List[tuple]:
+    """[(FileInfo id, [paths])] for every file posted in this channel, deleted messages included."""
     f, p = "fileinfo", "posts"
     sess.cur.execute(
-        f"SELECT fi.{sess.col(f, 'Path')}, fi.{sess.col(f, 'ThumbnailPath')}, fi.{sess.col(f, 'PreviewPath')} "
+        f"SELECT fi.{sess.col(f, 'Id')}, fi.{sess.col(f, 'Path')}, fi.{sess.col(f, 'ThumbnailPath')}, fi.{sess.col(f, 'PreviewPath')} "
         f"FROM {sess.q(f)} fi JOIN {sess.q(p)} p ON p.{sess.col(p, 'Id')} = fi.{sess.col(f, 'PostId')} "
         f"WHERE p.{sess.col(p, 'ChannelId')} = %s", (channel_id,))
-    return sorted({x for row in sess.cur.fetchall() for x in row if x})
+    return [(r[0], [x for x in r[1:] if x]) for r in sess.cur.fetchall()]
 
 
 def deactivated_user_dms(sess: Session) -> List[Dict]:
@@ -422,20 +286,6 @@ def deactivated_user_dms(sess: Session) -> List[Dict]:
         row = sess.cur.fetchone()
         dm["other"] = row[0] if row else "unknown user"
     return list(dms.values())
-
-
-def channel_post_ids(sess: Session, channel_id: str) -> List[str]:
-    p = "posts"
-    # Replies first: permanently deleting a thread root also drops its replies' rows but not their files.
-    sess.cur.execute(f"SELECT {sess.col(p, 'Id')} FROM {sess.q(p)} WHERE {sess.col(p, 'ChannelId')} = %s "
-                     f"ORDER BY {sess.col(p, 'RootId')} = '' , {sess.col(p, 'CreateAt')}", (channel_id,))
-    return [r[0] for r in sess.cur.fetchall()]
-
-
-def channel_has_posts(sess: Session, channel_id: str) -> bool:
-    p = "posts"
-    sess.cur.execute(f"SELECT EXISTS (SELECT 1 FROM {sess.q(p)} WHERE {sess.col(p, 'ChannelId')} = %s)", (channel_id,))
-    return bool(sess.cur.fetchone()[0])
 
 
 def _orphan_sql(sess: Session) -> str:
@@ -471,20 +321,18 @@ def _deleted_post_sql(sess: Session) -> str:
 
 
 def deleted_posts(sess: Session) -> List[Dict]:
-    """Messages users deleted (Mattermost keeps the row and every file). Not edit-history rows.
-    Replies come before roots, so a root's permanent delete never takes a reply's row first."""
+    """Messages users deleted that had files (Mattermost keeps the row and every file). Not edit-history rows."""
     p, f, c = "posts", "fileinfo", "channels"
     sess.cur.execute(
         f"SELECT p.{sess.col(p, 'Id')}, p.{sess.col(p, 'ChannelId')}, coalesce(ch.{sess.col(c, 'DisplayName')}, ''), "
-        f"fi.{sess.col(f, 'Path')}, fi.{sess.col(f, 'ThumbnailPath')}, fi.{sess.col(f, 'PreviewPath')} "
-        f"FROM {sess.q(p)} p LEFT JOIN {sess.q(f)} fi ON fi.{sess.col(f, 'PostId')} = p.{sess.col(p, 'Id')} "
+        f"fi.{sess.col(f, 'Id')}, fi.{sess.col(f, 'Path')}, fi.{sess.col(f, 'ThumbnailPath')}, fi.{sess.col(f, 'PreviewPath')} "
+        f"FROM {sess.q(p)} p JOIN {sess.q(f)} fi ON fi.{sess.col(f, 'PostId')} = p.{sess.col(p, 'Id')} "
         f"LEFT JOIN {sess.q(c)} ch ON ch.{sess.col(c, 'Id')} = p.{sess.col(p, 'ChannelId')} "
-        f"WHERE {_deleted_post_sql(sess)} "
-        f"ORDER BY p.{sess.col(p, 'RootId')} = '', p.{sess.col(p, 'CreateAt')}")
+        f"WHERE {_deleted_post_sql(sess)} ORDER BY p.{sess.col(p, 'CreateAt')}", ())
     posts: Dict[str, Dict] = {}
-    for post_id, channel_id, channel, *paths in sess.cur.fetchall():
-        it = posts.setdefault(post_id, {"id": post_id, "channel_id": channel_id, "channel": channel or "Direct message", "paths": []})
-        it["paths"] += [x for x in paths if x]
+    for post_id, channel_id, channel, file_id, *paths in sess.cur.fetchall():
+        it = posts.setdefault(post_id, {"id": post_id, "channel_id": channel_id, "channel": channel or "Direct message", "files": []})
+        it["files"].append((file_id, [x for x in paths if x]))
     return list(posts.values())
 
 
@@ -599,50 +447,20 @@ def deleted_emoji_images(sess: Session) -> List[Dict]:
     return [{"id": r[0], "name": r[1], "paths": [f"emoji/{r[0]}/image_deleted"]} for r in sess.cur.fetchall()]
 
 
-def _tidy_where(sess: Session, kind: str, now: int):
-    """(logical table, WHERE clause, params) for a database-tidy kind, fixed at scan time `now`."""
-    if kind == "history":
-        p = "posts"
-        return p, (f"coalesce({sess.col(p, 'OriginalId')}, '') <> '' AND {sess.col(p, 'DeleteAt')} > 0 "
-                   f"AND {sess.col(p, 'DeleteAt')} <= %s"), (now,)
-    if kind == "jobs":  # Mattermost's own SqlJobStore.Cleanup query
-        j = "jobs"
-        return j, f"{sess.col(j, 'CreateAt')} < %s AND {sess.col(j, 'Status')} NOT IN ('in_progress', 'pending')", (now - KEEP_MS,)
-    lm = "linkmetadata"
-    return lm, f"{sess.col(lm, 'Timestamp')} < %s", (now - KEEP_MS,)
-
-
-def tidy_item(sess: Session, kind: str) -> Optional[Dict]:
-    """One plan item per database tidy: how many rows, and roughly how much table space they hold."""
-    now = _now_ms(sess)
-    table, where, params = _tidy_where(sess, kind, now)
-    if table not in sess.t:
-        return None
-    sess.cur.execute(f"SELECT count(*) FROM {sess.q(table)} WHERE {where}", params)
-    rows = sess.cur.fetchone()[0]
-    if not rows:
-        return None
-    sess.cur.execute("SELECT pg_total_relation_size(oid), reltuples::bigint FROM pg_class WHERE oid = %s::regclass", (sess.q(table),))
-    size, total = sess.cur.fetchone()
-    total = max(total, rows)  # reltuples is an estimate (-1 before the first ANALYZE)
-    return {"kind": kind, "id": kind, "label": f"{rows:,} rows", "group": f"{sess.t[table]} table", "paths": [],
-            "bytes": 0, "db_bytes": int(size * rows / total), "missing": 0, "rows": rows, "at": now}
-
-
 def still_eligible(sess: Session, item: Dict) -> bool:
     """Re-check an item right before deleting it, so apply() never acts on stale scan data."""
     c, u, f = "channels", "users", "fileinfo"
-    if item["kind"] == "channel":
+    kind = item["kind"]
+    if kind == "channel":
         sess.cur.execute(f"SELECT {sess.col(c, 'DeleteAt')} FROM {sess.q(c)} WHERE {sess.col(c, 'Id')} = %s",
                          (item["id"],))
         row = sess.cur.fetchone()
         return bool(row and row[0] and int(row[0]) > 0)
-    if item["kind"] == "dm":
+    if kind == "dm":
         sess.cur.execute(
             f"SELECT 1 FROM {sess.q(c)} ch, {sess.q(u)} us WHERE ch.{sess.col(c, 'Id')} = %s "
             f"AND us.{sess.col(u, 'Id')} = %s AND us.{sess.col(u, 'DeleteAt')} > 0", (item["id"], item["user_id"]))
         return sess.cur.fetchone() is not None
-    kind = item["kind"]
     if kind == "deleted":
         sess.cur.execute(f"SELECT 1 FROM {sess.q('posts')} p WHERE p.{sess.col('posts', 'Id')} = %s AND {_deleted_post_sql(sess)}",
                          (item["id"],))
@@ -665,13 +483,6 @@ def still_eligible(sess: Session, item: Dict) -> bool:
         e = "emoji"
         sess.cur.execute(f"SELECT 1 FROM {sess.q(e)} WHERE {sess.col(e, 'Id')} = %s AND {sess.col(e, 'DeleteAt')} > 0", (item["id"],))
         return sess.cur.fetchone() is not None
-    if kind in TIDY:
-        table, where, params = _tidy_where(sess, kind, item["at"])
-        if table not in sess.t:
-            return False
-        sess.cur.execute(f"SELECT count(*) FROM {sess.q(table)} WHERE {where}", params)
-        row = sess.cur.fetchone()
-        return bool(row) and row[0] <= item.get("rows", 0)
     sess.cur.execute(f"SELECT 1 FROM {sess.q(f)} fi WHERE fi.{sess.col(f, 'Id')} = %s AND {_orphan_sql(sess)}",
                      (item["id"],))
     return sess.cur.fetchone() is not None
@@ -690,13 +501,8 @@ def _remote(sess: Session, rel: str) -> str:
 
 def measure_files(sess: Session, paths: List[str]):
     """-> (bytes on disk, number of paths missing on disk)"""
-    total, missing = 0, 0
-    for rel in paths:
-        try:
-            total += sess.fs.stat(_remote(sess, rel)).st_size
-        except IOError:
-            missing += 1
-    return total, missing
+    sizes = existing_sizes(sess, paths)
+    return sum(sizes.values()), len(paths) - len(sizes)
 
 
 def existing_sizes(sess: Session, paths: List[str]) -> Dict[str, int]:
@@ -710,40 +516,37 @@ def existing_sizes(sess: Session, paths: List[str]) -> Dict[str, int]:
     return out
 
 
-def _paths_in_use(sess: Session, paths: List[str], own_posts_sql: str = "", own_params=()) -> Set[str]:
+def _paths_in_use(sess: Session, paths: List[str], own_ids: Sequence[str] = ()) -> Set[str]:
     """Which of these paths a FileInfo row that isn't an orphan still points at. Mattermost's CopyFileInfos
     (used by plugins) gives a copy a new id but the same files, so a path can belong to more than one row.
-    own_posts_sql (a SELECT of post ids) leaves out the rows of the item being deleted."""
+    own_ids leaves out the rows of the item being pruned."""
     if not paths or getattr(sess, "cur", None) is None or "fileinfo" not in getattr(sess, "t", {}):
         return set()
     f = "fileinfo"
     cols = [sess.col(f, c) for c in ("Path", "ThumbnailPath", "PreviewPath")]
-    own = f" AND fi.{sess.col(f, 'PostId')} NOT IN ({own_posts_sql})" if own_posts_sql else ""
     sess.cur.execute(f"SELECT {', '.join('fi.' + c for c in cols)} FROM {sess.q(f)} fi "
-                     f"WHERE ({' OR '.join(f'fi.{c} = ANY(%s)' for c in cols)}) AND NOT ({_orphan_sql(sess)}){own}",
-                     (list(paths),) * 3 + tuple(own_params))
+                     f"WHERE ({' OR '.join(f'fi.{c} = ANY(%s)' for c in cols)}) AND NOT ({_orphan_sql(sess)}) "
+                     f"AND NOT (fi.{sess.col(f, 'Id')} = ANY(%s))",
+                     (list(paths),) * 3 + (list(own_ids),))
     return {p for row in sess.cur.fetchall() for p in row if p in paths}
 
 
-def _shares_files(sess: Session, it: Dict) -> bool:
-    """Would Mattermost's own permanent delete of this deleted message / DM remove a file another live record
-    still uses? Mattermost's RemoveFilesFromFileStore doesn't check, so Binday leaves such an item alone."""
-    p = "posts"
-    if it["kind"] == "deleted":
-        own, params = "%s", (it["id"],)
-    else:
-        own, params = f"SELECT {sess.col(p, 'Id')} FROM {sess.q(p)} WHERE {sess.col(p, 'ChannelId')} = %s", (it["id"],)
-    return bool(_paths_in_use(sess, it["paths"], own, params))
+def _multi_paths(sess: Session) -> Set[str]:
+    """Paths more than one FileInfo row points at: the only ones another record can share. One pass over the table."""
+    f = "fileinfo"
+    union = " UNION ALL ".join(f"SELECT {sess.col(f, c)} AS p FROM {sess.q(f)}" for c in ("Path", "ThumbnailPath", "PreviewPath"))
+    sess.cur.execute(f"SELECT p FROM ({union}) x WHERE coalesce(p, '') <> '' GROUP BY p HAVING count(*) > 1")
+    return {r[0] for r in sess.cur.fetchall()}
 
 
-SHARED_FILES = "Kept: another message still uses its files, and Mattermost's delete would remove them"
+SHARED_FILES = "Kept: another message still uses its files"
 
 
-def delete_files(sess: Session, paths: List[str]) -> int:
+def delete_files(sess: Session, paths: List[str], own_ids: Sequence[str] = ()) -> int:
     """Delete files; returns bytes freed. Missing files are ignored, other failures recorded.
     A file another live FileInfo row still uses is left in place."""
     freed = 0
-    in_use = _paths_in_use(sess, paths)
+    in_use = _paths_in_use(sess, paths, own_ids)
     for rel in paths:
         if rel in in_use:
             logger.warning(f"Kept {rel}: another file record still uses it")
@@ -761,14 +564,38 @@ def delete_files(sess: Session, paths: List[str]) -> int:
     return freed
 
 
+def prune(sess: Session, it: Dict) -> int:
+    """Remove the attachments of a channel, DM or deleted message, keeping every message.
+    Each FileInfo row is marked deleted first (Mattermost then stops showing it: no broken card),
+    then its files go. A file another record still uses keeps its row and its file."""
+    own = [fid for fid, _ in it["files"]]
+    in_use = _paths_in_use(sess, it["paths"], own)
+    files = [(fid, ps) for fid, ps in it["files"] if not in_use.intersection(ps)]
+    if not files:
+        raise RuntimeError(SHARED_FILES)
+    if len(files) < len(it["files"]):
+        logger.warning(f"Kept {len(it['files']) - len(files)} file(s) of {it['label']}: another record still uses them")
+    f = "fileinfo"
+    sess.cur.execute(f"UPDATE {sess.q(f)} SET {sess.col(f, 'DeleteAt')} = (extract(epoch from clock_timestamp()) * 1000)::bigint "
+                     f"WHERE {sess.col(f, 'Id')} = ANY(%s) AND {sess.col(f, 'DeleteAt')} = 0", ([fid for fid, _ in files],))
+    return delete_files(sess, [p for _, ps in files for p in ps], own)
+
+
 # --------------------------------------------------------------------------- scan / apply
+
+def _on_disk(sess: Session, files: List[tuple]):
+    """-> (the files with at least one path on disk, keeping only those paths; their bytes)."""
+    sizes = existing_sizes(sess, [p for _, ps in files for p in ps])
+    kept = [(fid, [p for p in ps if p in sizes]) for fid, ps in files]
+    return [(fid, ps) for fid, ps in kept if ps], sum(sizes.values())
+
 
 def scan(sess: Session, kinds: Set[str], progress: Callable[[str], None] = lambda msg: None,
          limit: int = 0, on_item: Optional[Callable[[Dict], None]] = None) -> List[Dict]:
-    """Dry run. Returns plan items: {kind, id, label, group, paths, bytes, missing, [user_id]}.
+    """Dry run. Returns plan items: {kind, id, label, group, paths, bytes, missing, [files], [user_id]}.
     on_item(item) is called as each item is measured. Raise from progress/on_item to stop early."""
     items: List[Dict] = []
-    covered: Set[str] = set()  # channel ids whose posts are already in the plan
+    covered: Set[str] = set()  # channel ids whose files are already in the plan
 
     def full() -> bool:  # --limit counts what will run: deleted messages riding with their channel don't count
         return bool(limit) and sum(1 for it in items if not it.get("inside")) >= limit
@@ -780,34 +607,40 @@ def scan(sess: Session, kinds: Set[str], progress: Callable[[str], None] = lambd
         if on_item and not extra.get("inside"):
             on_item(items[-1])
 
+    def add_files(kind, item_id, label, group, files, **extra):
+        """A prune item, only for files still on disk that no other record uses (pruned or shared ones never come back)."""
+        maybe = [p for _, ps in files for p in ps if p in multi]  # FileInfo.Path has no index: query only when it can matter
+        in_use = _paths_in_use(sess, maybe, [fid for fid, _ in files]) if maybe else set()
+        files, size = _on_disk(sess, [(fid, ps) for fid, ps in files if not in_use.intersection(ps)])
+        if files:
+            add(kind, item_id, label, group, [p for _, ps in files for p in ps], size=size, files=files, **extra)
+        return bool(files)
+
+    multi = _multi_paths(sess) if kinds & PRUNE else set()
     if "channel" in kinds:
-        progress("Listing teams...")
-        for team in mmctl_team_names(sess):
-            for ch in mmctl_archived_channels(sess, team):
-                if full(): break
-                label = ch.get("display_name") or ch.get("name") or ch["id"]
-                progress(f"Archived channel {team}: {label}")
-                add("channel", ch["id"], label, team, channel_file_paths(sess, ch["id"]))
+        progress("Finding archived channels...")
+        for ch in archived_channels(sess):
+            if full(): break
+            progress(f"Archived channel {ch['team']}: {ch['name']}")
+            if add_files("channel", ch["id"], ch["name"], ch["team"], channel_files(sess, ch["id"])):
                 covered.add(ch["id"])
 
     if "dm" in kinds and not full():
         progress("Finding DMs of deactivated users...")
         for dm in deactivated_user_dms(sess):
             if full(): break
-            if not channel_has_posts(sess, dm["id"]):
-                continue  # already emptied: Mattermost keeps the empty DM channel, nothing left to collect
             label = f"DM {dm['username']} & {dm['other']}" if dm["other"] != dm["username"] else f"DM {dm['username']} (self)"
             progress(label)
-            add("dm", dm["id"], label, "Direct messages", channel_file_paths(sess, dm["id"]), user_id=dm["user_id"])
-            covered.add(dm["id"])
+            if add_files("dm", dm["id"], label, "Direct messages", channel_files(sess, dm["id"]), user_id=dm["user_id"]):
+                covered.add(dm["id"])
 
     if "deleted" in kinds and not full():
-        progress("Finding deleted messages...")
+        progress("Finding files of deleted messages...")
         for d in deleted_posts(sess):
             if full(): break
-            # Inside a channel or DM in the plan: deleted with it, unless that row is kept (see collectable())
-            add("deleted", d["id"], f"in {d['channel']}", "Deleted messages", d["paths"], channel_id=d["channel_id"],
-                **({"inside": d["channel_id"]} if d["channel_id"] in covered else {}))
+            # Inside a channel or DM in the plan: its files go with it, unless that row is kept (see collectable())
+            add_files("deleted", d["id"], f"in {d['channel']}", "Deleted messages", d["files"], channel_id=d["channel_id"],
+                      **({"inside": d["channel_id"]} if d["channel_id"] in covered else {}))
 
     if "orphan" in kinds and not full():
         progress("Finding orphaned files...")
@@ -840,15 +673,6 @@ def scan(sess: Session, kinds: Set[str], progress: Callable[[str], None] = lambd
             if size:  # only deletions that left an image behind
                 add("emoji", e["id"], f":{e['name']}:", "Deleted emoji", e["paths"], size=size)
 
-    for kind in ("history", "jobs", "links"):
-        if kind in kinds and not full():
-            progress(f"Counting {KIND_LABELS[kind].lower()}...")
-            it = tidy_item(sess, kind)
-            if it:
-                items.append(it)
-                if on_item:
-                    on_item(it)
-
     progress(f"Scan complete: {len(items)} items.")
     return items
 
@@ -862,22 +686,20 @@ def collectable(items: List[Dict], kept_ids: Set[str] = frozenset()) -> List[Dic
 def apply(sess: Session, items: List[Dict],
           progress: Callable[[int, int, str], None] = lambda i, n, label: None,
           on_item: Optional[Callable[[Dict, str, int, List[str]], None]] = None) -> Dict:
-    """Delete exactly these plan items, in order. Items that changed since the scan are skipped.
+    """Remove exactly these plan items' files, in order. Items that changed since the scan are skipped.
     on_item(item, status, bytes_freed, new_errors) reports each item; status is
     'deleted', 'skipped' or 'failed' (failed = any error while handling it, even if some files went)."""
     deleted, skipped, freed = 0, 0, 0
     n = len(items)
-    batched: Dict[str, Dict[str, int]] = {}  # deleted-message id -> its file sizes before the batch removed them
-    tried: Set[str] = set()                  # deleted-message ids a batch already looked at
     for i, it in enumerate(items):
         progress(i, n, it["label"])
         errs_before, item_freed, status = len(sess.errors), 0, "deleted"
         try:
-            if it["kind"] == "deleted" and it["id"] not in tried:
-                batched.update(_delete_posts_batch(sess, items[i:i + 100], tried))
-            if it["id"] not in batched and not still_eligible(sess, it):
+            if not still_eligible(sess, it):
                 status = "skipped"
                 logger.warning(f"Skipped {it['kind']} {it['id']}: changed since scan")
+            elif it["kind"] in PRUNE:
+                item_freed = prune(sess, it)
             elif it["kind"] == "orphan":
                 f = "fileinfo"
                 sess.cur.execute(f"DELETE FROM {sess.q(f)} fi WHERE fi.{sess.col(f, 'Id')} = %s "
@@ -890,45 +712,8 @@ def apply(sess: Session, items: List[Dict],
                 item_freed = delete_files(sess, it["paths"])
                 u = "uploadsessions"
                 sess.cur.execute(f"DELETE FROM {sess.q(u)} WHERE {sess.col(u, 'Id')} = %s", (it["id"],))
-            elif it["kind"] in ("untracked", "emoji"):
+            else:  # untracked, emoji
                 item_freed = delete_files(sess, it["paths"])
-            elif it["kind"] in TIDY:
-                table, where, params = _tidy_where(sess, it["kind"], it["at"])
-                it["rows_deleted"] = 0
-                while True:  # 10,000 rows per statement: short locks and bounded WAL on big tables
-                    sess.cur.execute(f"DELETE FROM {sess.q(table)} WHERE ctid IN "
-                                     f"(SELECT ctid FROM {sess.q(table)} WHERE {where} LIMIT 10000)", params)
-                    it["rows_deleted"] += max(sess.cur.rowcount, 0)
-                    if sess.cur.rowcount < 10000:
-                        break
-                item_freed = 0  # table space only comes back with VACUUM
-            else:
-                # Mattermost's own delete runs first: if it fails, nothing of ours is gone yet.
-                if it["kind"] in ("deleted", "dm") and it["id"] not in batched and _shares_files(sess, it):
-                    raise RuntimeError(SHARED_FILES)
-                before = batched.pop(it["id"]) if it["id"] in batched else existing_sizes(sess, it["paths"])
-                if it["kind"] == "channel":
-                    sess.mmctl("channel", "delete", it["id"], "--confirm")
-                elif it["kind"] == "deleted":
-                    if not before.get("_batched") and _post_exists(sess, it["id"]):
-                        # the batch failed and this post is still there: retry it alone, so the error is its own
-                        sess.mmctl("post", "delete", it["id"], "--permanent", "--confirm")
-                    before.pop("_batched", None)
-                    # Mattermost's permanent delete keeps the message's earlier versions (edit history)
-                    p = "posts"
-                    sess.cur.execute(f"DELETE FROM {sess.q(p)} WHERE {sess.col(p, 'OriginalId')} = %s "
-                                     f"AND {sess.col(p, 'DeleteAt')} > 0", (it["id"],))
-                else:  # Mattermost can't delete DM channels; permanently delete every post (and its files) instead
-                    posts = channel_post_ids(sess, it["id"])
-                    for b in range(0, len(posts), 100):
-                        sess.mmctl("post", "delete", *posts[b:b + 100], "--permanent", "--confirm")
-                delete_files(sess, it["paths"])  # whatever Mattermost left on disk
-                if it["kind"] == "channel" and it["paths"]:  # Mattermost's channel delete keeps the FileInfo rows
-                    f = "fileinfo"
-                    sess.cur.execute(f"DELETE FROM {sess.q(f)} fi WHERE fi.{sess.col(f, 'Path')} = ANY(%s) "
-                                     f"AND {_orphan_sql(sess)}", (it["paths"],))
-                after = existing_sizes(sess, list(before))
-                item_freed = sum(size for path, size in before.items() if path not in after)
         except Exception as e:
             sess.error(f"Failed to purge {it['kind']} {it['label']} ({it['id']}): {e}")
         new_errors = sess.errors[errs_before:]
@@ -943,62 +728,6 @@ def apply(sess: Session, items: List[Dict],
     return {"deleted": deleted, "skipped": skipped, "bytes": freed}
 
 
-KIND_TABLES = {"channel": ("posts", "fileinfo"), "dm": ("posts", "fileinfo"), "deleted": ("posts", "fileinfo"),
-               "orphan": ("fileinfo",), "upload": ("uploadsessions",), "history": ("posts",), "jobs": ("jobs",),
-               "links": ("linkmetadata",), "untracked": (), "emoji": ()}
-
-
-def _post_exists(sess: Session, post_id: str) -> bool:
-    p = "posts"
-    sess.cur.execute(f"SELECT 1 FROM {sess.q(p)} WHERE {sess.col(p, 'Id')} = %s", (post_id,))
-    return sess.cur.fetchone() is not None
-
-
-def _delete_posts_batch(sess: Session, window: List[Dict], tried: Set[str]) -> Dict[str, Dict[str, int]]:
-    """Permanently delete the run of deleted messages at the start of `window` with one mmctl call
-    (in plan order: replies before roots). Returns {id: sizes before} for the ones it handled; on
-    failure they're marked unbatched and apply() retries each alone."""
-    run = []
-    for it in window:
-        if it["kind"] != "deleted" or it["id"] in tried:
-            break
-        run.append(it)
-    tried.update(it["id"] for it in run)
-    eligible = [it for it in run if still_eligible(sess, it) and not _shares_files(sess, it)]  # shared: handled alone
-    if not eligible:
-        return {}
-    sizes = {it["id"]: existing_sizes(sess, it["paths"]) for it in eligible}
-    try:
-        sess.mmctl("post", "delete", *[it["id"] for it in eligible], "--permanent", "--confirm")
-        ok = True
-    except Exception as e:
-        logger.warning(f"Batch delete of {len(eligible)} messages failed, retrying one by one: {e}")
-        ok = False
-    return {i: {**sz, "_batched": ok} for i, sz in sizes.items()}
-
-
-def vacuum_tables(items: List[Dict]) -> List[str]:
-    """The tables the given (collected) items deleted rows from: the only ones worth a VACUUM FULL."""
-    return sorted({t for it in items for t in KIND_TABLES[it["kind"]]})
-
-
-def vacuum(sess: Session, tables: Sequence[str]) -> None:
-    """VACUUM FULL on these tables. Each takes an exclusive lock while it runs; maintenance windows only."""
-    # A VACUUM waiting for its lock makes every Mattermost query on that table wait behind it: give up after 10 s.
-    sess.cur.execute("SET lock_timeout = '10s'")
-    try:
-        for table in tables:
-            if table in sess.t:
-                try:
-                    sess.cur.execute(f"VACUUM FULL ANALYZE {sess.q(table)}")
-                except Exception as e:
-                    busy = "lock timeout" in str(e).lower()
-                    sess.error(f"Vacuum of {sess.t[table]} failed: "
-                               + ("the table was busy for 10 s, so it was skipped; try again when the server is quiet" if busy else str(e)))
-    finally:
-        sess.cur.execute("RESET lock_timeout")
-
-
 # --------------------------------------------------------------------------- CLI
 
 def print_summary_table(items: List[Dict], mode: str, reclaimed: int, total_storage: int):
@@ -1010,10 +739,7 @@ def print_summary_table(items: List[Dict], mode: str, reclaimed: int, total_stor
     for it in items:
         display = f"{it['group']}: {it['label']}" if it["kind"] == "channel" else f"{KIND_LABELS[it['kind']]}: {it['label']}"
         if len(display) > 48: display = display[:45] + "..."
-        if "rows" in it:  # a database tidy: no files; its space comes back after VACUUM FULL
-            print(f"{display:<50} | {'-':<8} | ~{format_bytes(it['db_bytes'])} in DB")
-        else:
-            print(f"{display:<50} | {len(it['paths']):<8} | {format_bytes(it['bytes']):<10}")
+        print(f"{display:<50} | {len(it['paths']):<8} | {format_bytes(it['bytes']):<10}")
     print("-" * 80)
     print(f"{'RECLAIMED SPACE' if mode == 'EXECUTE' else 'RECLAIMABLE SPACE':<50} | {'':<8} | {format_bytes(reclaimed):<10}")
     print("-" * 80)
@@ -1025,62 +751,36 @@ def main():
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
                         handlers=[logging.FileHandler(LOG_DIR / "cli.log", mode="w"), logging.StreamHandler(sys.stdout)])
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Removes files Mattermost keeps. Never deletes a message.")
     env = Settings.from_env()
     ap.add_argument("--data-dir", default=env.data_dir, help="Mattermost's data directory as mounted here (env BINDAY_DATA_DIR)")
     ap.add_argument("--pg-dsn", default=env.pg, help="libpq DSN or postgres:// URL (env BINDAY_DATABASE_URL)")
-    ap.add_argument("--mm-server", default=env.mm_server, help="only without mmctl local mode (env BINDAY_MM_URL)")
-    ap.add_argument("--mm-token", default=env.mm_token, help="(env BINDAY_MM_TOKEN)")
-    ap.add_argument("--mm-profile", default="local")
-    ap.add_argument("--purge-archived-channels", action="store_true")
-    ap.add_argument("--purge-deactivated-users", action="store_true")
-    ap.add_argument("--purge-db-orphans", action="store_true")
-    ap.add_argument("--purge-deleted-posts", action="store_true", help="messages users deleted, and their files")
-    ap.add_argument("--purge-abandoned-uploads", action="store_true", help="unfinished uploads started over a week ago, idle since")
-    ap.add_argument("--purge-untracked-files", action="store_true", help="attachment files no database row points at")
-    ap.add_argument("--purge-deleted-emoji", action="store_true", help="images left by deleted custom emoji")
-    ap.add_argument("--tidy-edit-history", action="store_true", help="old versions of edited messages")
-    ap.add_argument("--tidy-jobs", action="store_true", help="finished job records older than 30 days")
-    ap.add_argument("--tidy-link-previews", action="store_true", help="link preview cache for messages older than 30 days")
-    ap.add_argument("--vacuum", action="store_true", help="VACUUM FULL the tables Binday deletes from (requires --execute)")
+    bins = ap.add_argument_group("bins")  # dest = the plan kind each flag selects
+    bins.add_argument("--purge-archived-channels", dest="channel", action="store_true", help="files posted in archived channels")
+    bins.add_argument("--purge-deactivated-users", dest="dm", action="store_true", help="files in DMs with deactivated users")
+    bins.add_argument("--purge-db-orphans", dest="orphan", action="store_true", help="files whose message is gone")
+    bins.add_argument("--purge-deleted-posts", dest="deleted", action="store_true", help="files of messages users deleted")
+    bins.add_argument("--purge-abandoned-uploads", dest="upload", action="store_true", help="unfinished uploads started over a week ago, idle since")
+    bins.add_argument("--purge-untracked-files", dest="untracked", action="store_true", help="attachment files no database row points at")
+    bins.add_argument("--purge-deleted-emoji", dest="emoji", action="store_true", help="images left by deleted custom emoji")
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
-    flags = {"channel": "purge_archived_channels", "dm": "purge_deactivated_users", "deleted": "purge_deleted_posts",
-             "orphan": "purge_db_orphans", "upload": "purge_abandoned_uploads", "untracked": "purge_untracked_files",
-             "emoji": "purge_deleted_emoji", "history": "tidy_edit_history", "jobs": "tidy_jobs", "links": "tidy_link_previews"}
-    kinds = {k for k, a in flags.items() if getattr(args, a)}
-    if not kinds and not args.vacuum:
-        ap.error("nothing to do: pass at least one --purge-*/--tidy-* flag or --vacuum")
+    kinds = {k for k in KINDS if getattr(args, k)}
+    if not kinds:
+        ap.error("nothing to do: pass at least one --purge-* flag")
 
     mode = "EXECUTE" if args.execute else "DRY-RUN"
     print(f"Starting... Mode: {mode}")
     if not args.pg_dsn:
         ap.error("no database: pass --pg-dsn or set BINDAY_DATABASE_URL")
-    sess = Session(Settings(data_dir=args.data_dir, pg=args.pg_dsn, mm_server=args.mm_server,
-                            mm_token=args.mm_token, mm_profile=args.mm_profile))
+    sess = Session(Settings(data_dir=args.data_dir, pg=args.pg_dsn))
     try:
-        if "channel" in kinds and channel_deletion_enabled(sess) is not True:
-            logger.error("ServiceSettings.EnableAPIChannelDeletion is false or couldn't be read, so archived channels can't be deleted.")
-            if args.execute: sys.exit(1)
-        problem = post_deletion_problem(sess) if kinds & {"dm", "deleted"} else None
-        if problem:
-            logger.error(f"{POST_DELETION_TITLE}: {problem}.")
-            if args.execute: sys.exit(1)
-
         items = collectable(scan(sess, kinds, progress=lambda m: print(".", end="", flush=True), limit=args.limit))
         reclaimed = sum(it["bytes"] for it in items)
         if args.execute:
             reclaimed = apply(sess, items)["bytes"]
-        if args.vacuum:
-            if args.execute:
-                # with bins: only the tables this run deleted from; --vacuum alone: every table Binday cleans
-                tables = vacuum_tables(items) if kinds else sorted({t for ts in KIND_TABLES.values() for t in ts})
-                print(f"\n[Maintenance] Running VACUUM FULL on {', '.join(tables) or 'nothing'}... (locks each table while it runs)")
-                vacuum(sess, tables)
-            else:
-                print("\n[Maintenance] Dry-Run: Skipping VACUUM FULL.")
         print("\nCalculating total storage usage...")
         total = storage_usage(sess)
     finally:

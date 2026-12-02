@@ -183,13 +183,6 @@ def main():
     _, emoji = call("POST", "/emoji", admin, raw=body, ctype=f"multipart/form-data; boundary={b}")
     call("DELETE", f"/emoji/{emoji['id']}", admin)
     seed["emoji_deleted"] = f"emoji/{emoji['id']}/image_deleted"
-    # old finished job records and link previews (40 days) go; recent ones stay
-    psql(f"INSERT INTO jobs (id, type, priority, createat, startat, lastactivityat, status, progress, data) VALUES "
-         f"('{uuid.uuid4().hex[:26]}', 'seed_old', 0, {now - 40 * day}, 0, 0, 'success', 100, '{{}}'), "
-         f"('{uuid.uuid4().hex[:26]}', 'seed_running', 0, {now - 40 * day}, 0, 0, 'in_progress', 50, '{{}}')")
-    psql(f"INSERT INTO linkmetadata (hash, url, timestamp, type, data) VALUES "
-         f"(101, 'https://example.com/old', {now - 40 * day}, 'opengraph', '{{}}'), "
-         f"(102, 'https://example.com/new', {now}, 'opengraph', '{{}}')")
 
     # files shared by two FileInfo rows (Mattermost's CopyFileInfos, used by plugins, keeps the paths):
     # a live copy of an archived-channel file and of an orphan must keep those files on disk
@@ -217,7 +210,7 @@ def main():
     call("POST", f"/bots/{bot['user_id']}/disable", admin)
     seed["bot_dm"] = {"id": botdm["id"], "file_ids": p["file_ids"]}
     seed["keep_files"] += p["file_ids"]
-    # a deleted message whose file a live copy still uses: Mattermost's own delete would remove the file, so it stays
+    # a deleted message whose file a live copy still uses: the file (and the copy's attachment) must stay
     sd = post_files(admin, town, "shared then deleted", some_files(1, "shareddel"))
     copy = uuid.uuid4().hex[:26]
     psql(f"INSERT INTO fileinfo SELECT (jsonb_populate_record(NULL::fileinfo, to_jsonb(f) || "
@@ -230,8 +223,8 @@ def main():
     print(f"Seeded. Users/passwords and ids written to {out}.")
     print("Expect the tool to find: 3 archived channels (2 with files), 3 DMs with deactivated users, "
           f"{len(seed['orphans'])} orphaned files, 1 deleted message, 1 abandoned upload, 1 untracked file, "
-          "1 deleted emoji image, old jobs and link previews. It must keep: keep-me, the DM with dave, draft-upload.png, "
-          "both files of the edited post, the in-progress upload and the fresh untracked file.")
+          "1 deleted emoji image. It must keep every message and channel, the files of keep-me and the DM with dave, "
+          "draft-upload.png, both files of the edited post, the in-progress upload and the fresh untracked file.")
 
 
 if __name__ == "__main__":

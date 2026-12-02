@@ -12,7 +12,8 @@ Some things are left out on purpose. Please don't send pull requests that:
 
 - delete anything without a dry run, a review and the typed `DELETE` confirmation,
 - remove the re-check that happens right before each item is deleted,
-- delete files on disk before Mattermost's own `mmctl` delete has succeeded,
+- delete messages, channels or users (Binday only removes files),
+- remove an attachment's files before its `FileInfo` row is marked deleted,
 - add telemetry or a self-updater.
 
 ## Build and test
@@ -30,7 +31,7 @@ python -m venv .venv
 .venv/Scripts/python gui.py --demo
 ```
 
-Any change to what gets deleted must also pass against the real test server in [testenv/](testenv/README.md): reset, seed, `verify.py --pre`, purge, `verify.py --post`. More in [docs/development.md](docs/development.md).
+Any change to what gets removed must also pass against the real test server in [testenv/](testenv/README.md): reset, seed, `verify.py --pre`, purge, `verify.py --post`. More in [docs/development.md](docs/development.md).
 
 ## Pull requests
 

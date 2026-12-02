@@ -27,7 +27,6 @@ CONFIG_DIR = core.LOG_DIR
 LOG_FILE = CONFIG_DIR / "binday.log"
 LOG_SHOWN = LOG_FILE.as_posix().replace(Path.home().as_posix(), "~")  # never a home folder with a user name in it
 FONT_FILE = "fonts/PublicSans.ttf"  # bundled in assets/ (SIL OFL, see assets/fonts/OFL.txt)
-SOCKET_DEFAULT = "/var/tmp/mattermost_local.socket"  # mmctl's default for MMCTL_LOCAL_SOCKET_PATH
 
 # ---------------------------------------------------------------- theme (DESIGN.md tokens)
 # Custom tokens ride on spare ColorScheme roles so light/dark switch with the OS automatically.
@@ -62,14 +61,13 @@ SIGNAL = "#5FD39A"   # rail-signal: the connected dot on the navy rail, the same
 MIN_W, SHORT_H = 1000, 720  # below MIN_W the layout scrolls sideways; below SHORT_H tables get a fixed height
 
 _LEFT, _ON_LEFT = C.TERTIARY, C.ON_TERTIARY  # brown: things left behind
-_DB, _ON_DB = INK2, SURF                       # neutral: database rows, no files
 KIND = {  # icon, chip bg, chip fg, short label, bin name, removes, stays
     "channel": (ft.Icons.INVENTORY_2_ROUNDED, C.SECONDARY, C.ON_SECONDARY, "Channel", "Archived channels",
-                "The channel, its messages and every file posted in it", "Active channels, even empty ones"),
+                "Every file posted in the channel (its messages stay readable)", "Every message, and all files in active channels"),
     "dm": (ft.Icons.PERSON_OFF_ROUNDED, C.TERTIARY_CONTAINER, C.ON_TERTIARY_CONTAINER, "DM", "Deactivated users' DMs",
-           "Every message and file in DMs with deactivated users, both sides (the empty conversation stays)", "The user accounts, DMs between active users, and DMs with disabled bots"),
+           "Every file in DMs with deactivated users, both sides (the messages stay)", "Every message, DMs between active users, and DMs with disabled bots"),
     "deleted": (ft.Icons.SPEAKER_NOTES_OFF_ROUNDED, _LEFT, _ON_LEFT, "Deleted", "Deleted messages",
-                "Messages people deleted (Mattermost only hides them) and their files", "Every message still in a conversation"),
+                "Files of messages people deleted (Mattermost only hides them)", "Every message, and files of messages still in a conversation"),
     "orphan": (ft.Icons.LINK_OFF_ROUNDED, _LEFT, _ON_LEFT, "Orphaned", "Orphaned files",
                "Files whose message is gone, or that an edit removed for good, and their records", "Avatars, plugins, uploads in drafts"),
     "upload": (ft.Icons.CLOUD_OFF_ROUNDED, _LEFT, _ON_LEFT, "Upload", "Abandoned uploads",
@@ -78,22 +76,14 @@ KIND = {  # icon, chip bg, chip fg, short label, bin name, removes, stays
                   "Files in attachment folders that no record points to, after a day", "Avatars, emoji, branding, plugins, exports"),
     "emoji": (ft.Icons.EMOJI_EMOTIONS_ROUNDED, _LEFT, _ON_LEFT, "Emoji", "Deleted emoji images",
               "Images Mattermost keeps after a custom emoji is deleted", "Every emoji still in use"),
-    "history": (ft.Icons.HISTORY_ROUNDED, _DB, _ON_DB, "History", "Edit history",
-                "Earlier versions of edited messages (no more Show edit history or restore)", "The current text of every message"),
-    "jobs": (ft.Icons.WORK_HISTORY_ROUNDED, _DB, _ON_DB, "Jobs", "Old job records",
-             "Records of finished background jobs, after 30 days", "Running and recent jobs"),
-    "links": (ft.Icons.LINK_ROUNDED, _DB, _ON_DB, "Previews", "Link preview cache",
-              "Cached previews on messages over 30 days old (fetched again when viewed)", "Previews on recent messages"),
 }
-SECTIONS = (("Conversations", ("channel", "dm", "deleted")), ("Leftover files", ("orphan", "upload", "untracked", "emoji")),
-            ("Database tidy · frees space after VACUUM FULL", ("history", "jobs", "links")))
+SECTIONS = (("Attachments · the messages stay", ("channel", "dm", "deleted")), ("Leftover files", ("orphan", "upload", "untracked", "emoji")))
 GROUPED = set(KIND) - {"channel", "dm"}  # one all-or-nothing row per bin in Review
 PLURAL = {"channel": "archived channels", "dm": "DMs of deactivated users", "deleted": "deleted messages",
           "orphan": "orphaned files", "upload": "abandoned uploads", "untracked": "untracked files",
-          "emoji": "deleted emoji images", "history": "edit history rows", "jobs": "old job records", "links": "cached link previews"}
+          "emoji": "deleted emoji images"}
 ONE = {"channel": "archived channel", "dm": "DM of a deactivated user", "deleted": "deleted message",
-       "orphan": "orphaned file", "upload": "abandoned upload", "untracked": "untracked file", "emoji": "deleted emoji image",
-       "history": "edit history row", "jobs": "old job record", "links": "cached link preview"}
+       "orphan": "orphaned file", "upload": "abandoned upload", "untracked": "untracked file", "emoji": "deleted emoji image"}
 
 
 def counted(kind: str, n: int) -> str:
@@ -101,33 +91,20 @@ def counted(kind: str, n: int) -> str:
 
 
 CHIP_LABEL = {"channel": "Channels", "dm": "DMs", "deleted": "Deleted", "orphan": "Orphans", "upload": "Uploads",
-              "untracked": "Untracked", "emoji": "Emoji", "history": "History", "jobs": "Jobs", "links": "Previews"}
-FILTERS = (("Channels", {"channel"}), ("DMs", {"dm"}), ("Leftovers", {"deleted", "orphan", "upload", "untracked", "emoji"}),
-           ("Database", {"history", "jobs", "links"}))
-LOCATION = {"dm": "DM channel", "orphan": "FileInfo", "deleted": "Posts", "upload": "Uploads",
+              "untracked": "Untracked", "emoji": "Emoji"}
+FILTERS = (("Channels", {"channel"}), ("DMs", {"dm"}), ("Leftovers", {"deleted", "orphan", "upload", "untracked", "emoji"}))
+LOCATION = {"dm": "DM channel", "orphan": "FileInfo", "deleted": "Deleted message", "upload": "Uploads",
             "untracked": "Attachments", "emoji": "emoji folder"}
 
 
-assert set(KIND) == set(PLURAL) == set(ONE) == set(CHIP_LABEL) == set(core.KINDS) == set(core.KIND_TABLES), "a bin is missing a label"
-
-
-def count_of(items) -> int:
-    """How many things a group of items is: database rows for a tidy, else items."""
-    return sum(i.get("rows", 1) for i in items)
+assert set(KIND) == set(PLURAL) == set(ONE) == set(CHIP_LABEL) == set(core.KINDS), "a bin is missing a label"
 
 
 def row_name(r) -> str:
     k = r[0]["kind"]
-    return counted(k, count_of(r)) if k in GROUPED else r[0]["label"]
+    return counted(k, len(r)) if k in GROUPED else r[0]["label"]
 
 
-def db_legend(items, done=None) -> list:
-    """One legend entry for all database-tidy rows: (swatch, pattern, label, count, size text)."""
-    tidy = [i for i in items if i["kind"] in core.TIDY]
-    if not tidy:
-        return []
-    rows = f"{count_of(tidy):,}" if done is None else (f"{done:,}" if done is not True else f"0 of {count_of(tidy):,}")
-    return [(_DB, None, "Database rows", rows, f"≈ {gb(sum(i['db_bytes'] for i in tidy))} after VACUUM")]
 STEPS = ("Connect", "Scan", "Review", "Collect")
 
 
@@ -246,17 +223,10 @@ def pressable(content, on_click, radius, bgcolor=None, border=None, focus=PRIMAR
     return ft.TextButton(content=content, on_click=on_click, style=style, width=width, disabled=disabled, tooltip=tooltip)
 
 
-def outline(focused=False):
-    return ft.OutlineInputBorder(side=ft.BorderSide(2 if focused else 1, PRIMARY if focused else LINE), border_radius=10)
-
-
-def borders():
-    return {ft.ControlState.DEFAULT: outline(), ft.ControlState.FOCUSED: outline(True)}
-
-
 def field(label, value="", password=False, helper=None, hint=None, width=None, expand=False) -> ft.TextField:
     return ft.TextField(label=label, value=value, password=password, can_reveal_password=password, hint_text=hint,
-                        helper=helper, width=width, expand=expand, border=borders(), text_size=14, dense=True,
+                        helper=helper, width=width, expand=expand, border={st: ft.OutlineInputBorder(side=ft.BorderSide(w, c), border_radius=10) for st, w, c in
+                                ((ft.ControlState.DEFAULT, 1, LINE), (ft.ControlState.FOCUSED, 2, PRIMARY))}, text_size=14, dense=True,
                         content_padding=ft.Padding.symmetric(horizontal=14, vertical=14))
 
 
@@ -318,11 +288,7 @@ def what_to_do(status: str, errors) -> str:
     if status == "skipped":
         return "Nothing. It changed after the scan, so it was left as it was."
     if "still uses its files" in text:
-        return "Nothing. Kept on purpose: deleting it would remove files another message still shows."
-    if "post delete" in text:
-        return "Set EnableAPIPostDeletion = true (or run mmctl in local mode), then scan again."
-    if "channel delete" in text:
-        return "Check that channel deletion is enabled, then scan again."
+        return "Nothing. Kept on purpose: another message still shows these files."
     if "permission" in text:
         return "Fix file ownership in the data directory, then scan again."
     return "See the log for details, then scan again."
@@ -363,26 +329,24 @@ class PurgeApp:
         self.step, self.max_step, self.locked = 0, 0, False
         self.server_name, self.server_state = "", ""
         self._last_paint = 0.0
-        # connect: every section's latest check rows, {"files"|"database"|"mmctl": [(ok, title, detail)]}
+        # connect: every section's latest check rows, {"files"|"database": [(ok, title, detail)]}
         self.results, self.testing, self.connecting = {}, set(), False
         # scan
-        self.kinds = set(KIND) - {"history", "untracked"}  # opt in: edit history changes what users see,
-        self.nested = []                                    # and untracked files are judged from the disk alone
+        self.kinds = set(KIND) - {"untracked"}  # opt in: untracked files are judged from the disk alone
+        self.nested = []
         self.scanning, self.stop_scan = False, False
         self.scan_msg, self.scan_started = "", 0.0
         self.found = []
         self.scan_done_kinds = set()
         self.items = []
-        self.deletion_enabled, self.post_problem = None, None
         # review
         self.rows, self.selected = [], set()
         self.filter_kind, self.search = None, ""
-        self.vacuum_after = False
         # collect / results
         self.route, self.route_status, self.current = [], {}, None
         self.collect_started, self.result = 0.0, None
         self.storage_before = self.storage_after = 0
-        self.results_filter, self.vacuum_ran = "problems", False
+        self.results_filter = "problems"
         self.attach(page)
         self._on_connect()  # read-only: the setup is checked as soon as Binday opens
 
@@ -469,25 +433,20 @@ class PurgeApp:
             ft.Column(status, spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER, width=88)])
 
     # ----------------------------------------------------------------- 1. Connect
-    SECTIONS = (("files", ft.Icons.FOLDER_OUTLINED, "Data directory"), ("database", ft.Icons.STORAGE_ROUNDED, "Database"),
-                ("mmctl", ft.Icons.TERMINAL_ROUNDED, "mmctl"))
+    SECTIONS = (("files", ft.Icons.FOLDER_OUTLINED, "Data directory"), ("database", ft.Icons.STORAGE_ROUNDED, "Database"))
     TEST_NAMES = {k: name for k, _, name in SECTIONS}
-    TESTS = {"files": "test_files", "database": "test_database", "mmctl": "test_mmctl"}
+    TESTS = {"files": "test_files", "database": "test_database"}
 
     def _setting_rows(self, key) -> list:
         """What this section is set to: (label, value)."""
         s = self.settings
         if key == "files":
             return [("Path", s.data_dir), ("Binday runs as", core._uid())]
-        if key == "database":
-            try:
-                pw = "Set" if core.psycopg2.extensions.parse_dsn(s.pg).get("password") else "Not set"
-            except Exception:
-                pw = "–"
-            return [("Connection", s.db_label() if s.pg else "Not set"), ("Password", pw)]
-        return [("Local-mode socket", os.environ.get("MMCTL_LOCAL_SOCKET_PATH") or SOCKET_DEFAULT),
-                ("Login instead", f"{s.mm_server} · token {'set' if s.mm_token else 'not set'}" if s.mm_server else
-                 "Not set (only needed without local mode)")]
+        try:
+            pw = "Set" if core.psycopg2.extensions.parse_dsn(s.pg).get("password") else "Not set"
+        except Exception:
+            pw = "–"
+        return [("Connection", s.db_label() if s.pg else "Not set"), ("Password", pw)]
 
     def _section(self, key, icon, title, grow=True) -> ft.Control:
         rows = []
@@ -504,7 +463,7 @@ class PurgeApp:
             *rows]), padding=20, expand=grow)
 
     def _connect(self) -> ft.Control:
-        (files, database), mmctl = (self._section(*s) for s in self.SECTIONS[:2]), self._section(*self.SECTIONS[2], grow=False)
+        files, database = (self._section(*s) for s in self.SECTIONS)
         check_rows = []
         for key, _, name in self.SECTIONS:
             if key in self.testing:
@@ -513,7 +472,7 @@ class PurgeApp:
             else:
                 check_rows += [self._check_row(*c) for c in self.results.get(key, [])]
         if not check_rows:
-            check_rows = [T("Binday checks the data directory, the database and mmctl. Nothing on the server changes.", 13, color=INK2)]
+            check_rows = [T("Binday checks the data directory and the database. Nothing on the server changes.", 13, color=INK2)]
         connected = self.max_step >= 1 and not self.connecting
         wide = (self.page.width or 1280) >= 1200  # logical px: three columns; narrower windows stack
         status = panel(ft.Column(spacing=0, controls=[
@@ -522,10 +481,10 @@ class PurgeApp:
         stretch = ft.CrossAxisAlignment.STRETCH
         forms = ft.Row([files, database], spacing=GAP, vertical_alignment=stretch, intrinsic_height=True)
         if wide:
-            body = [ft.Row([ft.Column([forms, mmctl], spacing=GAP, expand=True, horizontal_alignment=stretch), status],
+            body = [ft.Row([ft.Column([forms], spacing=GAP, expand=True, horizontal_alignment=stretch), status],
                            spacing=GAP, vertical_alignment=ft.CrossAxisAlignment.START)]
         else:  # narrow: the result rides above the settings as a strip of chips, so it's never below the fold
-            body = ([self._check_strip()] if (self.results or self.testing) else []) + [forms, mmctl]
+            body = ([self._check_strip()] if (self.results or self.testing) else []) + [forms]
         head = title_row("Check the setup", "Binday runs next to Mattermost. Nothing on the server changes until you confirm a deletion.")
         return screen(head, body, scroll=True,
                       right=[btn("Check again" if connected else "Connect",
@@ -620,10 +579,8 @@ class PurgeApp:
         try:
             if ready:
                 self.sess = core.Session(self.settings)
-                self.deletion_enabled = core.channel_deletion_enabled(self.sess)
-                self.post_problem = core.post_deletion_problem(self.sess)
                 self.storage_before = core.storage_usage(self.sess)
-                self.server_name, self.server_state = core.site_name(self.sess), "connected"
+                self.server_name, self.server_state = "Mattermost", "connected"
                 self.max_step, self.items, self.rows, self.found, self.nested, self.selected = 1, [], [], [], [], set()
             else:
                 self.server_name = ""
@@ -636,10 +593,10 @@ class PurgeApp:
 
     # ----------------------------------------------------------------- 2. Scan
     def _scan(self) -> ft.Control:
-        counts = {k: [0, 0, 0] for k in KIND}  # items (rows for a tidy), files, bytes (table space for a tidy)
+        counts = {k: [0, 0, 0] for k in KIND}  # items, files, bytes
         for it in self.found:
             c = counts[it["kind"]]
-            c[0] += it.get("rows", 1); c[1] += len(it["paths"]); c[2] += it["bytes"] or it.get("db_bytes", 0)
+            c[0] += 1; c[1] += len(it["paths"]); c[2] += it["bytes"]
         current = next((k for k in core.KINDS if k in self.kinds and k not in self.scan_done_kinds), None) if self.scanning else None
 
         header = ft.Container(ft.Row([ft.Container(width=40 + 36 + 14), *[ft.Container(B(h.upper(), 12, INK2), width=w, expand=x, alignment=ft.Alignment(1, 0) if h in ("Items", "Files", "Size") else None)
@@ -655,16 +612,15 @@ class PurgeApp:
             for kind in kinds:
                 icon, bg, fg, short, name, removes, stays = KIND[kind]
                 items, files, size = counts[kind]
-                approx = "≈ " if kind in core.TIDY else ""
                 on = kind in self.kinds
                 if not on:
                     tail = [T("Skipped", color=INK2)]
                     cells = ("–", "–")
                 elif kind in self.scan_done_kinds:
-                    tail = [B(approx + gb(size), 14, INK), ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, color=OK, size=18)]
+                    tail = [B(gb(size), 14, INK), ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, color=OK, size=18)]
                     cells = (items, files)
                 elif kind == current:
-                    tail = [B(approx + gb(size), 14, INK), spinner(16, OK)]
+                    tail = [B(gb(size), 14, INK), spinner(16, OK)]
                     cells = (items, files)
                 else:
                     tail = [T("Waiting" if self.scanning else "Not scanned", color=INK2)]
@@ -678,13 +634,13 @@ class PurgeApp:
                     ft.Container(T(f"{cells[1]:,}" if isinstance(cells[1], int) else cells[1], color=INK), width=64, alignment=ft.Alignment(1, 0)),
                     ft.Container(ft.Row(tail, spacing=6, alignment=ft.MainAxisAlignment.END), width=140)]),
                     padding=ft.Padding.symmetric(horizontal=14, vertical=8),
-                    border=ft.Border.only(bottom=ft.BorderSide(1, LINE2)) if kind != "links" else None))
+                    border=ft.Border.only(bottom=ft.BorderSide(1, LINE2)) if kind != "emoji" else None))
         bins = panel(ft.Column(rows, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH), padding=0)
 
         head = title_row("Choose what to collect",
-                         "A scan only reads. It lists each item and measures it on disk, so you can review before anything is deleted.")
+                         "A scan only reads. It measures each item's files on disk, so you can review before anything is removed. Messages are never deleted.")
         blocks = [bins]
-        total = sum(c[2] for k, c in counts.items() if k not in core.TIDY)
+        total = sum(c[2] for c in counts.values())
         if self.scanning or self.found:
             elapsed = int(time.monotonic() - self.scan_started) if self.scanning else 0
             prog = panel(ft.Column(spacing=10, controls=[
@@ -695,9 +651,9 @@ class PurgeApp:
             recent = list(reversed(self.found[-30:]))  # fewer controls per repaint keeps the scan screen responsive
             found_rows = [ft.Container(ft.Row(spacing=14, controls=[
                 ft.Container(bin_label(it["kind"], it["label"]), expand=2), ft.Container(T(it["group"], color=INK2), expand=1),
-                ft.Container(T(f"{it['rows']:,} rows" if "rows" in it else f"{len(it['paths'])} file{'s' if len(it['paths']) != 1 else ''}",
+                ft.Container(T(f"{len(it['paths'])} file{'s' if len(it['paths']) != 1 else ''}",
                                color=INK), width=90, alignment=ft.Alignment(1, 0)),
-                ft.Container(B(f"≈ {gb(it['db_bytes'])}" if "rows" in it else gb(it["bytes"]), 14, INK), width=110, alignment=ft.Alignment(1, 0))]),
+                ft.Container(B(gb(it["bytes"]), 14, INK), width=110, alignment=ft.Alignment(1, 0))]),
                 padding=ft.Padding.symmetric(horizontal=16, vertical=8), border=ft.Border.only(bottom=ft.BorderSide(1, LINE2)))
                 for it in recent]
             found = panel(ft.Column(spacing=0, height=300, controls=[
@@ -705,7 +661,7 @@ class PurgeApp:
                              padding=ft.Padding.symmetric(horizontal=16, vertical=12), border=ft.Border.only(bottom=ft.BorderSide(1, LINE))),
                 ft.ListView(found_rows, expand=True)]), padding=0)
             blocks = [prog, bins, found]
-        return screen(head, blocks, scroll=True, left=[note(ft.Icons.VISIBILITY_OUTLINED, "Dry run · nothing is deleted at this step")],
+        return screen(head, blocks, scroll=True, left=[note(ft.Icons.VISIBILITY_OUTLINED, "Dry run · nothing is removed at this step")],
                       right=[btn("Stop scan", ft.Icons.STOP_CIRCLE_OUTLINED, self._on_stop, "outline") if self.scanning else
                              btn("Scan again" if self.found else "Run dry-run scan", ft.Icons.RADAR_ROUNDED, self._on_scan,
                                  "outline" if self.found else "fill", disabled=not self.kinds),
@@ -773,7 +729,7 @@ class PurgeApp:
     # ----------------------------------------------------------------- 3. Review
     def _build_rows(self):
         rows = [[it] for it in self.items if it["kind"] not in GROUPED]
-        for k in KIND:  # ponytail: leftovers and database tidies are one all-or-nothing row each; thousands of rows are slow
+        for k in KIND:  # ponytail: each leftover bin is one all-or-nothing row; thousands of rows are slow
             group = [it for it in self.items if it["kind"] == k and k in GROUPED]
             if group:
                 rows.append(group)
@@ -812,12 +768,12 @@ class PurgeApp:
                 ft.Container(expand=True),
                 T(f"{len(sel):,} items · {sum(len(i['paths']) for i in sel):,} files selected", color=INK2)]),
             load_bar(segs),
-            legend([(KIND[k][1], None, CHIP_LABEL[k], f"{count_of(by_kind[k]):,}", gb(sum(i["bytes"] for i in by_kind[k])))
-                    for k in KIND if k not in core.TIDY and any(i["kind"] == k for i in self.items)] + db_legend(sel)
+            legend([(KIND[k][1], None, CHIP_LABEL[k], f"{len(by_kind[k]):,}", gb(sum(i["bytes"] for i in by_kind[k])))
+                    for k in KIND if any(i["kind"] == k for i in self.items)]
                    + ([(None, HATCH, "Kept", len(kept), gb(kept_bytes))] if kept else []))]),
             padding=ft.Padding.only(left=22, right=22, top=18, bottom=16))
 
-        counts = {k: count_of([it for it in self.items if it["kind"] == k]) for k in KIND}
+        counts = {k: sum(1 for it in self.items if it["kind"] == k) for k in KIND}
         filters = ft.Row(spacing=8, controls=[
             filter_chip(f"All {len(self.rows):,}", self.filter_kind is None, lambda e: self._set_filter(None)),
             *[filter_chip(f"{name} {sum(1 for r in self.rows if r[0]['kind'] in kinds):,}", self.filter_kind == name,
@@ -849,11 +805,10 @@ class PurgeApp:
                 ft.DataCell(T(LOCATION.get(first["kind"], first["group"]), color=INK2 if not on else INK)),
                 ft.DataCell(ft.Row([T(f"{files:,}" if files else "–", color=INK if on else INK2)] + ([tag(f"{missing} missing")] if missing else []),
                                    spacing=8, alignment=ft.MainAxisAlignment.END)),
-                ft.DataCell(ft.Row([T(f"≈ {gb(sum(i['db_bytes'] for i in r))} of table", color=INK2)], alignment=ft.MainAxisAlignment.END)
-                            if first["kind"] in core.TIDY else size_cell(nbytes, max_bytes, kept=not on))]))
+                ft.DataCell(size_cell(nbytes, max_bytes, kept=not on))]))
         tbl = table(["Plan", "Name", "Bin", "Location", "Files", "Size"], drows, checkbox=True,
                     on_select_all=lambda e: self._select_all(not self._all_visible_selected()))
-        orphan_note = " · each leftover and database bin is one row" if any(counts[k] for k in GROUPED) else ""
+        orphan_note = " · each leftover bin is one row" if any(counts[k] for k in GROUPED) else ""
         short = self._short()
         table_panel = panel(ft.Column(spacing=0, expand=True, controls=[
             ft.Column([ft.Row([tbl])], scroll=ft.ScrollMode.AUTO, expand=True),
@@ -866,11 +821,8 @@ class PurgeApp:
 
         return screen(title_row("Review the load", f"{self.scan_msg}. Untick anything you want to keep. Largest first."),
                       [load, toolbar, table_panel], scroll=short,
-                      left=[ft.Checkbox(value=self.vacuum_after, on_change=lambda e: setattr(self, "vacuum_after", e.control.value)),
-                            T("Run VACUUM FULL afterwards", color=INK),
-                            ft.Container(T("· shrinks the database file, locks the cleaned tables while it runs", color=INK2, max_lines=1,
-                                           overflow=ft.TextOverflow.ELLIPSIS), expand=True)],
-                      right=[btn(f"Delete {len(sel):,} items · {gb(sel_bytes)}…", ft.Icons.DELETE_FOREVER_ROUNDED,
+                      left=[note(ft.Icons.CHAT_OUTLINED, "Only files are removed · every message stays")],
+                      right=[btn(f"Remove {sum(len(i['paths']) for i in sel):,} files · {gb(sel_bytes)}…", ft.Icons.DELETE_FOREVER_ROUNDED,
                                  self._on_delete, "danger", disabled=not sel)])
 
     def _set_filter(self, kind):
@@ -906,37 +858,31 @@ class PurgeApp:
         if not sel:
             return
         size_str = gb(sum(i["bytes"] for i in sel))
-        no_channels = self.deletion_enabled is not True and any(i["kind"] == "channel" for i in sel)
-        no_posts = bool(self.post_problem) and any(i["kind"] in ("dm", "deleted") for i in sel)
-        blocked = no_channels or no_posts
+        n_files = sum(len(i["paths"]) for i in sel)
         lines = []
-        tidy = [i for i in sel if i["kind"] in core.TIDY]
-        groups = [(k, [i for i in sel if i["kind"] == k], None) for k in KIND if k not in core.TIDY]
-        if tidy:
-            groups.append((tidy[0]["kind"], tidy, f"{count_of(tidy):,} database rows"))
-        for k, its, text in groups:
+        for k in KIND:
+            its = [i for i in sel if i["kind"] == k]
             if its:
-                size = f"≈ {gb(sum(i['db_bytes'] for i in its))} after VACUUM" if k in core.TIDY else gb(sum(i["bytes"] for i in its))
-                lines.append(ft.Container(ft.Row([chip(k), T(text or counted(k, count_of(its)), color=INK, expand=True, max_lines=1,
+                size = gb(sum(i["bytes"] for i in its))
+                lines.append(ft.Container(ft.Row([chip(k), T(counted(k, len(its)), color=INK, expand=True, max_lines=1,
                                                               overflow=ft.TextOverflow.ELLIPSIS),
                                                   B(size, 14, INK)], spacing=12),
                                           padding=ft.Padding.symmetric(horizontal=14, vertical=6),
                                           border=ft.Border.only(bottom=ft.BorderSide(1, LINE2))))
         lines.append(ft.Container(ft.Row([ft.Icon(ft.Icons.FUNCTIONS_ROUNDED, size=20, color=INK),
-                                          T(f"Total · {sum(len(i['paths']) for i in sel):,} files", weight=ft.FontWeight.W_800, color=INK),
+                                          T(f"Total · {n_files:,} files", weight=ft.FontWeight.W_800, color=INK),
                                           ft.Container(expand=True), T(size_str, weight=ft.FontWeight.W_800, color=INK)], spacing=12),
                                   padding=ft.Padding.symmetric(horizontal=14, vertical=11), bgcolor=SURF2))
-        confirm = btn(f"Delete {size_str}", ft.Icons.DELETE_FOREVER_ROUNDED, None, "danger", disabled=True)
+        confirm = btn(f"Remove {size_str}", ft.Icons.DELETE_FOREVER_ROUNDED, None, "danger", disabled=True)
         ok_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, color=OK, visible=False)
         typed = field("Type DELETE to confirm", width=484)
-        typed.disabled = blocked
         typed.suffix = ok_icon
         typed.autofocus = True
 
         def on_type(ev):
             match = typed.value.strip() == "DELETE"
             ok_icon.visible = match
-            confirm.disabled = blocked or not match
+            confirm.disabled = not match
             self.page.update()
 
         def do_delete(ev):
@@ -947,10 +893,6 @@ class PurgeApp:
             self._start_collect(sel)
 
         typed.on_change, confirm.on_click = on_type, do_delete
-        warn = ([self._check_row(None, "Channel deletion is off on the server",
-                                 "Untick archived channels, or set EnableAPIChannelDeletion = true and check again.")] if no_channels else []) + \
-               ([self._check_row(None, core.POST_DELETION_TITLE,
-                                 f"{self.post_problem}. Untick DMs and deleted messages to go on.")] if no_posts else [])
         self.page.show_dialog(ft.AlertDialog(
             modal=True, bgcolor=SURF, barrier_color=ft.Colors.with_opacity(0.46, C.SCRIM),
             shape=ft.RoundedRectangleBorder(radius=22), content_padding=ft.Padding.only(left=28, right=28, top=26, bottom=8),
@@ -958,19 +900,15 @@ class PurgeApp:
                 ft.Row(spacing=14, controls=[
                     ft.Container(ft.Icon(ft.Icons.WARNING_ROUNDED, color=C.ON_ERROR_CONTAINER, size=28), width=48, height=48,
                                  border_radius=14, bgcolor=C.ERROR_CONTAINER, alignment=ft.Alignment(0, 0)),
-                    ft.Column([T(f"Delete {len(sel):,} items for good?", 22, ft.FontWeight.W_800, INK),
+                    ft.Column([T(f"Remove {n_files:,} files for good?", 22, ft.FontWeight.W_800, INK),
                                T(f"From {self.server_name} · {self.settings.data_dir}", color=INK2)], spacing=2, expand=True)]),
                 ft.Container(ft.Column([  # many bins scroll inside the list; the total row stays put
-                    ft.Column(lines[:-1], spacing=0, scroll=ft.ScrollMode.AUTO, height=max(78, min(39 * (len(lines) - 1), 312, (self.page.height or 800) - 410
-                                       - 44 * self.vacuum_after - 62 * (no_channels + no_posts)))), lines[-1]],
+                    ft.Column(lines[:-1], spacing=0, scroll=ft.ScrollMode.AUTO, height=max(78, min(39 * (len(lines) - 1), 312, (self.page.height or 800) - 410))), lines[-1]],
                     spacing=0), border=ft.Border.all(1, LINE), border_radius=14, clip_behavior=ft.ClipBehavior.ANTI_ALIAS),
-                ft.Text(spans=[ft.TextSpan("Mattermost deletes the channels and messages through mmctl; Binday then removes the files and "
-                                           "database rows left behind. ", ft.TextStyle(color=INK2)),
+                ft.Text(spans=[ft.TextSpan("Every message stays. Its attachments disappear from Mattermost and their files are removed "
+                                           "from the data directory. ", ft.TextStyle(color=INK2)),
                                ft.TextSpan("This can't be undone.", ft.TextStyle(color=INK, weight=ft.FontWeight.W_700)),
-                               ft.TextSpan(" Back up the database and the data directory first.", ft.TextStyle(color=INK2))], size=14),
-                *warn,
-                *([T(f"Then VACUUM FULL on {', '.join(core.vacuum_tables(sel)) or 'nothing'}: each table is locked while it's rewritten.",
-                     13, color=INK2)] if self.vacuum_after else []),
+                               ft.TextSpan(" Back up the data directory first.", ft.TextStyle(color=INK2))], size=14),
                 ft.Container(typed, margin=ft.Margin.only(top=6))])),
             actions=[btn("Cancel", None, lambda ev: self.page.pop_dialog(), "text"), confirm],
             actions_padding=ft.Padding.only(left=28, right=28, bottom=22, top=4)))
@@ -983,13 +921,13 @@ class PurgeApp:
         self.route = [[it for it in sel if it["plan"] == p] for p in plan_rows]
         self.route_status = {p: {"status": "queued", "freed": 0, "deleted": 0, "failed": 0, "skipped": 0, "errors": []} for p in plan_rows}
         self.current, self.result, self.results_filter = None, None, "problems"
-        self.collect_started, self.vacuum_ran = time.monotonic(), False
+        self.collect_started = time.monotonic()
         self.locked, self.step, self.max_step, self.server_state = True, 3, 3, "deleting"
         self.paint()
         ordered = [it for row in self.route for it in row]
-        self.page.run_thread(self._collect_worker, ordered, self.vacuum_after)
+        self.page.run_thread(self._collect_worker, ordered)
 
-    def _collect_worker(self, ordered, run_vacuum):
+    def _collect_worker(self, ordered):
         def progress(i, n, label):
             if i < n:
                 self.current = ordered[i]["plan"]
@@ -1009,12 +947,6 @@ class PurgeApp:
         self.sess.errors.clear()
         try:
             self.result = core.apply(self.sess, ordered, progress=progress, on_item=on_item)
-            if run_vacuum:
-                self.current = "vacuum"
-                self.paint()
-                n = len(self.sess.errors)
-                core.vacuum(self.sess, core.vacuum_tables(ordered))
-                self.vacuum_ran = len(self.sess.errors) == n
             self.storage_after = core.storage_usage(self.sess)
         except Exception as ex:
             logging.exception("Collect failed")
@@ -1032,7 +964,7 @@ class PurgeApp:
         total = sum(it["bytes"] for it in planned) or 1
         segs, entries = [], []
         for k, its in by_kind.items():
-            if not its or k in core.TIDY:
+            if not its:
                 continue
             kb = sum(i["bytes"] for i in its) or 1
             plans = sorted({i["plan"] for i in its})
@@ -1046,10 +978,6 @@ class PurgeApp:
             done_n = sum(self.route_status[p]["deleted"] for p in plans)
             entries.append((KIND[k][1], None, CHIP_LABEL[k],
                             f"{done_n:,}" + ("" if self.result else f" of {len(its):,}"), gb(freed) if self.result else ""))
-        tidy_plans = sorted({i["plan"] for i in planned if i["kind"] in core.TIDY})
-        if tidy_plans:
-            done_rows = sum(i.get("rows_deleted", 0) for i in planned if i["kind"] in core.TIDY)
-            entries += db_legend(planned, done_rows if self.result else True)
         skipped = sum(s["skipped"] for s in self.route_status.values())
         failed = sum(s["failed"] for s in self.route_status.values())
         if skipped:
@@ -1105,8 +1033,7 @@ class PurgeApp:
 
         if running:
             cur_row = next((r for r in self.route if r[0]["plan"] == self.current), None)
-            cur_text = "Running VACUUM FULL…" if self.current == "vacuum" else \
-                (f"#{self.current:03d} · {row_name(cur_row)}" if cur_row else "Starting…")
+            cur_text = f"#{self.current:03d} · {row_name(cur_row)}" if cur_row else "Starting…"
             pct = done_items / len(planned) if planned else 1
             rows = []
             at = next((n for n, r in enumerate(self.route) if r[0]["plan"] == self.current), 0)
@@ -1162,16 +1089,7 @@ class PurgeApp:
             filter_chip(f"All {len(self.route):,}", self.results_filter == "all", lambda e: self._set_results_filter("all"))])
         body = ft.Column([ft.Row([table(["Plan", "Item", "What happened", "What to do"], rows)])], scroll=ft.ScrollMode.AUTO) if rows else \
             ft.Container(T("No problems. Everything in the plan was collected.", color=INK2), padding=16)
-        problem_panel = panel(body, padding=0)
-        blocks = [load, filters, problem_panel]
-        if not self.vacuum_ran:
-            blocks.append(panel(ft.Row(spacing=16, controls=[
-                ft.Icon(ft.Icons.STORAGE_ROUNDED, size=28, color=PRIMARY),
-                ft.Column([B("The database file hasn't shrunk yet", 14, INK),
-                           T("Deleted rows free space inside PostgreSQL, but the file on disk only shrinks after VACUUM FULL. "
-                             "It locks the tables Binday cleaned while it runs, so do it in a maintenance window.", color=INK2)], spacing=2, expand=True),
-                btn("Run VACUUM FULL…", ft.Icons.COMPRESS_ROUNDED, self._on_vacuum, "outline", disabled=self.locked)]),
-                padding=20))
+        blocks = [load, filters, panel(body, padding=0)]
         return screen(head, blocks, scroll=True, left=[note(ft.Icons.DESCRIPTION_OUTLINED, f"Full details for every item are in the log, {LOG_SHOWN}")],
                       right=[btn("Open log", ft.Icons.DESCRIPTION_OUTLINED, self._show_log, "outline"),
                              btn("Scan again", ft.Icons.RADAR_ROUNDED, self._scan_again)])
@@ -1198,36 +1116,6 @@ class PurgeApp:
         self.max_step, self.step = 1, 1
         self.storage_before = self.storage_after or self.storage_before
         self.paint()
-
-    def _on_vacuum(self, e=None):
-        def run(ev):
-            if self.locked:
-                return
-            self.page.pop_dialog()
-            self.locked, self.server_state = True, "deleting"  # no navigation, reconnect or second vacuum meanwhile
-            self.paint()
-            self.toast("Running VACUUM FULL… the cleaned tables are locked until it finishes.")
-            self.page.run_thread(worker)
-
-        def worker():
-            n = len(self.sess.errors)
-            try:
-                core.vacuum(self.sess, core.vacuum_tables([it for row in self.route for it in row]))
-                self.storage_after = core.storage_usage(self.sess)
-            finally:
-                self.vacuum_ran = len(self.sess.errors) == n
-                self.locked, self.server_state = False, "connected"
-            self.paint()
-            self.toast("VACUUM FULL finished." if self.vacuum_ran else "VACUUM FULL failed. See the log.")
-
-        self.page.show_dialog(ft.AlertDialog(
-            modal=True, bgcolor=SURF, shape=ft.RoundedRectangleBorder(radius=22),
-            title=T("Run VACUUM FULL now?", 22, ft.FontWeight.W_800, INK),
-            content=T(f"It rewrites {', '.join(core.vacuum_tables([it for row in self.route for it in row])) or 'nothing'} "
-                      "(the tables this run deleted from) and locks each until it finishes. Mattermost can't show messages or "
-                      "files from a locked table, so only do this in a maintenance window.", color=INK2, width=440),
-            actions=[btn("Cancel", None, lambda ev: self.page.pop_dialog(), "text"),
-                     btn("Run VACUUM FULL", ft.Icons.COMPRESS_ROUNDED, run)]))
 
 
 APP = None

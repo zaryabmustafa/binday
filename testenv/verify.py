@@ -1,7 +1,7 @@
 """Check the test server's real state against what seed.py created.
 
     python testenv/verify.py --pre                 before purging: everything must still exist
-    python testenv/verify.py --post [--kept NAME]  after purging: targets gone, keepers intact
+    python testenv/verify.py --post [--kept NAME]  after purging: target files gone, every message and keeper intact
                                                    (--kept payroll-2023 if you unticked it in the app)
 
 Checks rows in Postgres and files on disk (inside the Binday container). Exits 1 on any failure.
@@ -66,16 +66,23 @@ def main():
     def expect(label, actual, wanted):
         checks.append((actual == wanted, label, actual, wanted))
 
+    def messages(channel_id) -> int:
+        return min(int(psql(f"SELECT count(*) FROM posts WHERE channelid = '{channel_id}' AND type = ''")), 1)
+
+    # Binday removes files only: every channel, DM and message stays
     for name, c in seed["channels"].items():
         target = post and c["archived"] and name not in kept
-        expect(f"channel {name}: row", rows("channels", [c["id"]]), 0 if target else 1)
+        expect(f"channel {name}: row (kept)", rows("channels", [c["id"]]), 1)
+        if c["file_ids"]:
+            expect(f"channel {name}: messages (kept)", messages(c["id"]), 1)
         expect(f"channel {name}: files on disk", on_disk(gone(c.get("paths", []))), 0 if target else len(gone(c.get("paths", []))))
     for name, d in seed["dms"].items():
         target = post and d["target"]
-        # Mattermost can't delete DM channels: the conversation stays, its posts must be gone
-        posts = int(psql(f"SELECT count(*) FROM posts WHERE channelid = '{d['id']}' AND type = ''"))
-        expect(f"DM {name}: messages", min(posts, 1), 0 if target else 1)
+        expect(f"DM {name}: messages (kept)", messages(d["id"]), 1)
         expect(f"DM {name}: files on disk", on_disk(d.get("paths", [])), 0 if target else len(d.get("paths", [])))
+    # no attachment Mattermost still shows may point at a file that's gone
+    visible = psql("SELECT path FROM fileinfo WHERE deleteat = 0 AND coalesce(postid, '') <> ''").splitlines()
+    expect("visible attachments whose file is missing", len(visible) - on_disk(visible), 0)
     n = len(seed["orphans"])
     expect("orphaned FileInfo rows", rows("fileinfo", seed["orphans"]), 0 if post else n)
     expect("orphaned files on disk", on_disk(gone(seed.get("orphan_paths", []))), 0 if post else len(gone(seed.get("orphan_paths", []))))
@@ -85,8 +92,8 @@ def main():
 
     if "deleted_post" in seed:  # the newer bins (seed.py from this version on)
         d = seed["deleted_post"]
-        expect("deleted message: row", rows("posts", [d["post_id"]]), 0 if post else 1)
-        expect("deleted message: edit history", int(psql(f"SELECT count(*) FROM posts WHERE originalid = '{d['post_id']}'")), 0 if post else 1)
+        expect("deleted message: row (kept)", rows("posts", [d["post_id"]]), 1)
+        expect("deleted message: edit history (kept)", int(psql(f"SELECT count(*) FROM posts WHERE originalid = '{d['post_id']}'")), 1)
         expect("deleted message: files on disk", on_disk(seed.get("deleted_paths", [])), 0 if post else len(seed.get("deleted_paths", [])))
         expect("edited post: still live", int(psql(f"SELECT count(*) FROM posts WHERE id = '{seed['edited_post']['post_id']}' AND deleteat = 0")), 1)
         up = seed["uploads"]
@@ -96,17 +103,9 @@ def main():
         expect("untracked old file", on_disk([seed["untracked"]["old"]]), 0 if post else 1)
         expect("untracked fresh file (kept)", on_disk([seed["untracked"]["fresh"]]), 1)
         expect("deleted emoji image", on_disk([seed["emoji_deleted"]]), 0 if post else 1)
-        cutoff = "(extract(epoch from now()) * 1000)::bigint - 30 * 86400000::bigint"
-        old_jobs = int(psql(f"SELECT count(*) FROM jobs WHERE createat < {cutoff} AND status NOT IN ('in_progress', 'pending')"))
-        expect("old finished jobs", min(old_jobs, 1), 0 if post else 1)
-        expect("old running job (kept)", int(psql("SELECT count(*) FROM jobs WHERE type = 'seed_running'")), 1)
-        expect("link previews (old, recent)",
-               psql("SELECT string_agg(hash::text, ',' ORDER BY hash) FROM linkmetadata WHERE hash IN (101, 102)"),
-               "102" if post else "101,102")
         expect("lingering session of a finished upload (kept)", rows("uploadsessions", [seed["lingering_session"]]), 1)
         if "bot_dm" in seed:
-            expect("DM with a disabled bot: messages (kept)",
-                   min(int(psql(f"SELECT count(*) FROM posts WHERE channelid = '{seed['bot_dm']['id']}' AND type = ''")), 1), 1)
+            expect("DM with a disabled bot: messages (kept)", messages(seed["bot_dm"]["id"]), 1)
             expect("deleted message sharing a live file: row (left alone)", rows("posts", [seed["shared_deleted"]["post_id"]]), 1)
         avatars = sh("docker", "exec", "mm-purge-test-binday-1", "sh", "-c", f"ls {DATA}/users/*/profile.png | wc -l").stdout.strip()
         expect("profile images untouched", int(avatars or 0) > 0, True)

@@ -4,8 +4,6 @@
 #
 #   docker compose -f compose.standalone.yml up -d      start
 #   docker compose -f compose.standalone.yml stop       stop: it can delete data, so don't leave it running
-#
-# Mattermost itself needs local mode on and its /var/tmp on MM_SOCKET_DIR (README, step 1).
 name: binday
 
 services:
@@ -13,7 +11,7 @@ services:
     image: ghcr.io/zaryabmustafa/binday:${BINDAY_VERSION:-latest}
     container_name: binday
     restart: "no"
-    user: "2000:2000"   # the owner of Mattermost's files and socket
+    user: "2000:2000"   # the owner of Mattermost's files
     security_opt:
       - no-new-privileges:true
     environment:
@@ -23,7 +21,6 @@ services:
       TZ: ${TZ:-UTC}
     volumes:
       - ${MM_DATA_DIR:?set MM_DATA_DIR in .env (Mattermost's data directory on this host)}:/mattermost/data:rw
-      - ${MM_SOCKET_DIR:?set MM_SOCKET_DIR in .env (the host folder mounted at Mattermost's /var/tmp)}:/var/tmp
     ports:
       - "127.0.0.1:8550:8550"   # this server only; reach it with an SSH tunnel or your own HTTPS proxy
     networks: [mattermost]

@@ -18,7 +18,7 @@ Then open http://127.0.0.1:8550. `--demo` uses made-up data and connects to noth
 |---|---|
 | `app.py` | The engine (connect, scan, apply) and the command line |
 | `gui.py` | The web app (Flet). UI only, no deletion logic |
-| `Dockerfile`, `compose.binday.yml` | The image, and the compose file users add next to Mattermost's |
+| `Dockerfile`, `compose.binday.yml`, `compose.standalone.yml` | The image, the compose file users add next to Mattermost's, and one that runs Binday on its own |
 | `demo.py` | The synthetic server behind `--demo` |
 | `test_app.py` | Self-check with fakes: `python test_app.py` |
 | `testenv/` | A real Mattermost test server in Docker ([testenv/README.md](../testenv/README.md)) |
@@ -30,7 +30,7 @@ Then open http://127.0.0.1:8550. `--demo` uses made-up data and connects to noth
 .venv/Scripts/python test_app.py
 ```
 
-Any change to how things are deleted should also pass against the real test server: reset, seed, `verify.py --pre`, purge, `verify.py --post`. See [testenv/README.md](../testenv/README.md).
+Any change to what gets removed should also pass against the real test server: reset, seed, `verify.py --pre`, purge, `verify.py --post`. See [testenv/README.md](../testenv/README.md).
 
 ## Build the image
 
@@ -38,7 +38,7 @@ Any change to how things are deleted should also pass against the real test serv
 docker build -t binday .
 ```
 
-The image copies `mmctl` from the official Mattermost image (`MATTERMOST_VERSION` build argument), installs `requirements.txt` and runs `gui.py` as `2000:2000`, Mattermost's user. The test server below builds and runs it for you.
+The image installs `requirements.txt` on `python:3.13-slim` and runs `gui.py` as `2000:2000`, Mattermost's user. The test server below builds and runs it for you.
 
 ## Release
 

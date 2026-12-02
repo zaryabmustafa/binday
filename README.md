@@ -64,7 +64,7 @@ Mattermost's data retention is an Enterprise feature, so on **Team Edition** the
 
 ### You need
 
-- A Mattermost server running in **Docker** (any edition, x86-64), with **PostgreSQL**. The steps below use the [official Mattermost Docker setup](https://github.com/mattermost/docker); any other compose file works the same way.
+- A Mattermost server running in **Docker** (any edition), with **PostgreSQL**. The steps below use the [official Mattermost Docker setup](https://github.com/mattermost/docker); any other compose file works the same way.
 - A recent **backup** of the data directory (and of the database, since Binday updates file records). Removed files are gone for good.
 
 ### Install
@@ -184,7 +184,7 @@ No. Binday talks only to your Mattermost and its database, and the page loads no
 
 ## Limitations
 
-- Mattermost must use PostgreSQL, and the image is x86-64 only.
+- Mattermost must use PostgreSQL. The image runs on x86-64 and ARM64 (arm64) servers.
 - Binday frees disk space, not database space. It never deletes messages, channels, users or edit history.
 - Every bin except archived channels and DMs is reviewed as one all-or-nothing row, not item by item.
 - Binday's web page has its own password but no user accounts. Keep it on `127.0.0.1` behind an SSH tunnel, or put it behind your own HTTPS proxy.

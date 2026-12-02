@@ -1,12 +1,12 @@
 # How Binday works
 
-Binday runs on your own computer and reaches the Mattermost server over SSH. Nothing is installed on the server.
+Binday is a container that runs next to Mattermost on the same server, and you use it from your browser. It reaches nothing outside that server.
 
 | It uses | For |
 |---|---|
-| **SSH** (password, key file or agent) | Running `mmctl` inside the Mattermost Docker container, measuring the data directory, and removing files over SFTP |
-| **PostgreSQL** | Finding what to clean up. Reached directly, or through the SSH connection so the database stays private |
-| **`mmctl`** | Mattermost's own commands for deleting channels and posts |
+| **The data directory**, mounted into the container | Measuring files and removing them. Binday runs as Mattermost's user, so it can delete exactly what Mattermost can |
+| **PostgreSQL**, on the compose network | Finding what to clean up |
+| **`mmctl`**, shipped in the image | Mattermost's own commands for deleting channels and posts, sent over Mattermost's local-mode socket (shared through a volume), so no login or API permission is needed |
 
 ## What it cleans up
 
@@ -33,7 +33,7 @@ Every bin was checked against Mattermost 12.1's source and on a real test server
 
 ## The four steps
 
-1. **Connect.** Checks SSH, the database, `mmctl`, whether channel deletion is enabled, and the data directory size. Each section also has its own **Test** button: Server (SSH login, data directory, Docker container, mmctl inside it), Database (connection and Mattermost's tables) and mmctl login (logs in with the URL and token, then makes a real call).
+1. **Connect.** Runs as soon as you open Binday: the data directory (found, and Binday may delete in it), the database (reachable, holds Mattermost's tables) and `mmctl` (reaches Mattermost, and may delete channels and posts). Each section shows its settings and has its own **Check** button. Settings come from the container's environment variables; the screen names each one.
 2. **Scan (dry run).** Lists every item and measures its files on disk. Read-only.
 3. **Review.** Shows the space to reclaim split by bin, largest first. Untick anything you want to keep.
 4. **Collect.** You confirm by typing `DELETE`, then items are removed in plan order. Results list every skipped or failed item with the cause and what to do next.
@@ -49,7 +49,9 @@ Every bin was checked against Mattermost 12.1's source and on a real test server
 - **A finished upload is never an abandoned one.** An upload session whose file became an attachment is left alone, even if its session row lingered.
 - **Mattermost deletes first.** For channels, DMs and deleted messages, Binday asks Mattermost to delete, and only then removes leftover files. A refused channel or message touches nothing. A DM is emptied 100 messages at a time, so a refusal part-way leaves the rest for the next run.
 - **Shared files are never handed to Mattermost.** Mattermost's own post delete doesn't check whether another message uses the same files, so a deleted message or DM whose files another live record uses is left alone and reported.
-- **Ages come from the database clock**, not your computer's, so a wrong workstation clock can't shrink the one-day and one-week guards.
+- **Ages come from the database clock**, not the container's, so a wrong clock can't shrink the one-day and one-week guards.
+- **One tab at a time.** Every browser tab shows the same Binday. The newest tab drives it and the others say so, so two people can't run deletions at once. A scan or deletion keeps running on the server if the tab closes.
+- **A password, and only on this server.** Binday won't open without `BINDAY_PASSWORD`, and `compose.binday.yml` publishes it on `127.0.0.1` only, so you reach it through an SSH tunnel.
 - **VACUUM FULL won't stall the server.** If a table is busy for 10 seconds it's skipped, instead of queueing every Mattermost query behind it. It still needs free disk space about the size of each table it rewrites.
 - **Failures don't stop the run, and they're never hidden.** Every problem is listed with its plan number and written to the log.
 
@@ -59,8 +61,7 @@ Every bin was checked against Mattermost 12.1's source and on a real test server
 
 | What | Where |
 |---|---|
-| Saved connection profiles | `~/.binday/profiles.json` (no passwords) |
-| Passwords and tokens | Your OS keychain (Windows Credential Manager, macOS Keychain, Linux Secret Service), under `binday` |
-| Log of every run | `~/.binday/binday.log` (desktop app), `./binday.log` (command line) |
+| Settings | The Binday container's environment variables (`compose.binday.yml`); see the [README](../README.md#settings) |
+| Log of every run | `/binday/binday.log` in the container (web app), `/binday/cli.log` (command line). **Open log** on the Results screen shows the last 400 lines. Mount a volume at `/binday` to keep them |
 
-Binday talks only to your server. There's no telemetry and no update check.
+Binday talks only to your Mattermost and its database. The page loads nothing from outside the container: no CDN, no telemetry, no update check. Every response carries a Content-Security-Policy that lets the browser load and connect to Binday only, and forbids framing.

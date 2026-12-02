@@ -1,35 +1,33 @@
 #!/usr/bin/env python3
-"""Binday for Mattermost: the desktop app (Flet). See DESIGN.md and mockup/index.html.
+"""Binday for Mattermost: the web app (Flet), served from a container next to Mattermost.
+See DESIGN.md and mockup/index.html.
 
-  python gui.py            desktop app
+  python gui.py            serve on BINDAY_HOST:BINDAY_PORT (default 127.0.0.1:8550)
   python gui.py --demo     synthetic server and data, nothing real is touched
-  python gui.py --web      open in a browser instead of a window (combine with --demo)
 
 Flow: Connect -> Scan (dry run) -> Review -> Confirm -> Collecting -> Results.
-All deletion logic lives in app.py; this file is UI only.
+One app state is shared by every browser tab: the newest tab drives it, and a run keeps going
+on the server if the tab closes. All deletion logic lives in app.py; this file is UI only.
 """
 
-import json
+import hmac
 from typing import List
 import logging
 import os
 import sys
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
 import flet as ft
 
 import app as core
 
-CONFIG_DIR = Path.home() / ".binday"
-PROFILES_FILE = CONFIG_DIR / "profiles.json"
+CONFIG_DIR = core.LOG_DIR
 LOG_FILE = CONFIG_DIR / "binday.log"
-LOG_SHOWN = "~/.binday/binday.log"  # how the path is shown (never the full home path with the user name)
-KEYRING_SERVICE = "binday"
-SECRETS = ("ssh_password", "db_password", "mm_token")
+LOG_SHOWN = LOG_FILE.as_posix().replace(Path.home().as_posix(), "~")  # never a home folder with a user name in it
 FONT_FILE = "fonts/PublicSans.ttf"  # bundled in assets/ (SIL OFL, see assets/fonts/OFL.txt)
+SOCKET_DEFAULT = "/var/tmp/mattermost_local.socket"  # mmctl's default for MMCTL_LOCAL_SOCKET_PATH
 
 # ---------------------------------------------------------------- theme (DESIGN.md tokens)
 # Custom tokens ride on spare ColorScheme roles so light/dark switch with the OS automatically.
@@ -60,6 +58,8 @@ INK, INK2, INK3 = C.ON_SURFACE, C.ON_SURFACE_VARIANT, C.TERTIARY_FIXED
 LINE, LINE2, SURF, SURF2, GROUND = C.OUTLINE, C.OUTLINE_VARIANT, C.SURFACE, C.SURFACE_CONTAINER_LOW, C.SURFACE_CONTAINER_LOWEST
 RAIL, RAIL_INK, RAIL_DIM, RAIL_ACTIVE = C.INVERSE_SURFACE, C.ON_INVERSE_SURFACE, C.ON_SECONDARY_CONTAINER, C.SECONDARY_CONTAINER
 OK, KEPT, PRIMARY, RED = C.PRIMARY_FIXED, C.SECONDARY_FIXED, C.PRIMARY, C.ERROR
+SIGNAL = "#5FD39A"   # rail-signal: the connected dot on the navy rail, the same in both themes
+MIN_W, SHORT_H = 1000, 720  # below MIN_W the layout scrolls sideways; below SHORT_H tables get a fixed height
 
 _LEFT, _ON_LEFT = C.TERTIARY, C.ON_TERTIARY  # brown: things left behind
 _DB, _ON_DB = INK2, SURF                       # neutral: database rows, no files
@@ -91,6 +91,15 @@ GROUPED = set(KIND) - {"channel", "dm"}  # one all-or-nothing row per bin in Rev
 PLURAL = {"channel": "archived channels", "dm": "DMs of deactivated users", "deleted": "deleted messages",
           "orphan": "orphaned files", "upload": "abandoned uploads", "untracked": "untracked files",
           "emoji": "deleted emoji images", "history": "edit history rows", "jobs": "old job records", "links": "cached link previews"}
+ONE = {"channel": "archived channel", "dm": "DM of a deactivated user", "deleted": "deleted message",
+       "orphan": "orphaned file", "upload": "abandoned upload", "untracked": "untracked file", "emoji": "deleted emoji image",
+       "history": "edit history row", "jobs": "old job record", "links": "cached link preview"}
+
+
+def counted(kind: str, n: int) -> str:
+    return f"{n:,} {ONE[kind] if n == 1 else PLURAL[kind]}"
+
+
 CHIP_LABEL = {"channel": "Channels", "dm": "DMs", "deleted": "Deleted", "orphan": "Orphans", "upload": "Uploads",
               "untracked": "Untracked", "emoji": "Emoji", "history": "History", "jobs": "Jobs", "links": "Previews"}
 FILTERS = (("Channels", {"channel"}), ("DMs", {"dm"}), ("Leftovers", {"deleted", "orphan", "upload", "untracked", "emoji"}),
@@ -99,7 +108,7 @@ LOCATION = {"dm": "DM channel", "orphan": "FileInfo", "deleted": "Posts", "uploa
             "untracked": "Attachments", "emoji": "emoji folder"}
 
 
-assert set(KIND) == set(PLURAL) == set(CHIP_LABEL) == set(core.KINDS) == set(core.KIND_TABLES), "a bin is missing a label"
+assert set(KIND) == set(PLURAL) == set(ONE) == set(CHIP_LABEL) == set(core.KINDS) == set(core.KIND_TABLES), "a bin is missing a label"
 
 
 def count_of(items) -> int:
@@ -109,7 +118,7 @@ def count_of(items) -> int:
 
 def row_name(r) -> str:
     k = r[0]["kind"]
-    return f"{count_of(r):,} {PLURAL[k]}" if k in GROUPED else r[0]["label"]
+    return counted(k, count_of(r)) if k in GROUPED else r[0]["label"]
 
 
 def db_legend(items, done=None) -> list:
@@ -120,44 +129,6 @@ def db_legend(items, done=None) -> list:
     rows = f"{count_of(tidy):,}" if done is None else (f"{done:,}" if done is not True else f"0 of {count_of(tidy):,}")
     return [(_DB, None, "Database rows", rows, f"≈ {gb(sum(i['db_bytes'] for i in tidy))} after VACUUM")]
 STEPS = ("Connect", "Scan", "Review", "Collect")
-
-
-# ---------------------------------------------------------------- profiles & secrets
-
-def load_profiles() -> dict:
-    try:
-        return json.loads(PROFILES_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def save_profiles(profiles: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    PROFILES_FILE.write_text(json.dumps(profiles, indent=2))
-
-
-def get_secret(profile: str, key: str) -> str:
-    try:
-        import keyring
-        return keyring.get_password(KEYRING_SERVICE, f"{profile}:{key}") or ""
-    except Exception:
-        return ""
-
-
-def set_secret(profile: str, key: str, value: str) -> bool:
-    """Store in the OS keychain. Returns False if no keychain is available (secret is then not saved)."""
-    try:
-        import keyring
-        if value:
-            keyring.set_password(KEYRING_SERVICE, f"{profile}:{key}", value)
-        else:
-            try:
-                keyring.delete_password(KEYRING_SERVICE, f"{profile}:{key}")
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
 
 
 # ---------------------------------------------------------------- small UI pieces
@@ -186,7 +157,7 @@ def panel(content, padding=20, expand=False, width=None, height=None) -> ft.Cont
 
 def heading(title: str, sub: str) -> ft.Control:
     return ft.Column(spacing=6, controls=[
-        T(title, 28, ft.FontWeight.W_800, INK), T(sub, 15, color=INK2)])
+        ft.Semantics(content=T(title, 28, ft.FontWeight.W_800, INK), header=True, heading_level=1), T(sub, 15, color=INK2)])
 
 
 GAP, HEAD_GAP, BAR_H = 16, 24, 58  # between blocks; title to body; footer bar height (same on every screen)
@@ -229,7 +200,7 @@ def bin_label(kind: str, text=None) -> ft.Control:
 
 def swatch(color=None, pattern=None) -> ft.Container:
     return ft.Container(width=12, height=12, border_radius=3, bgcolor=color, gradient=pattern,
-                        border=ft.Border.all(1, INK if pattern is XHATCH else KEPT) if pattern else None)
+                        border=ft.Border.all(1, INK if pattern is XHATCH else INK2) if pattern else None)
 
 
 def _stripes(color) -> ft.LinearGradient:
@@ -245,18 +216,34 @@ XHATCH = _stripes(INK)   # failed: not collected (never red)
 def btn(text, icon=None, on_click=None, kind="fill", disabled=False, small=False) -> ft.Control:
     pad = ft.Padding.symmetric(horizontal=12 if small else 18, vertical=7 if small else 10)
     shape = ft.RoundedRectangleBorder(radius=10 if small else 12)
-    style = ft.ButtonStyle(padding=pad, shape=shape, text_style=ft.TextStyle(size=13 if small else 14, weight=ft.FontWeight.W_700))
+    style = ft.ButtonStyle(padding=pad, shape=shape, text_style=ft.TextStyle(size=13 if small else 14, weight=ft.FontWeight.W_700, font_family="Public Sans"))
     if kind == "danger":
         # per-state colours: a fixed red would hide the disabled state
         style.bgcolor = {ft.ControlState.DISABLED: ft.Colors.with_opacity(0.12, INK), ft.ControlState.DEFAULT: RED}
         style.color = {ft.ControlState.DISABLED: ft.Colors.with_opacity(0.38, INK), ft.ControlState.DEFAULT: C.ON_ERROR}
+        style.side = ring(INK)
         return ft.FilledButton(text, icon=icon, on_click=on_click, disabled=disabled, style=style)
     if kind == "outline":
-        style.side, style.color = ft.BorderSide(1, LINE), INK
+        style.side, style.color = ring(PRIMARY, ft.BorderSide(1, LINE)), INK
         return ft.OutlinedButton(text, icon=icon, on_click=on_click, disabled=disabled, style=style)
     if kind == "text":
+        style.side = ring(PRIMARY)
         return ft.TextButton(text, icon=icon, on_click=on_click, disabled=disabled, style=style)
+    style.side = ring(INK)
     return ft.FilledButton(text, icon=icon, on_click=on_click, disabled=disabled, style=style)
+
+
+def ring(color, rest=None) -> dict:
+    """Button border per state: a 2px focus ring for keyboard users, `rest` otherwise."""
+    return {ft.ControlState.FOCUSED: ft.BorderSide(2, color), ft.ControlState.DEFAULT: rest or ft.BorderSide(0, ft.Colors.TRANSPARENT)}
+
+
+def pressable(content, on_click, radius, bgcolor=None, border=None, focus=PRIMARY, padding=None, width=None,
+              disabled=False, tooltip=None) -> ft.Control:
+    """A custom-drawn control that is a real button: reachable with Tab, a focus ring, a button to screen readers."""
+    style = ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=radius), padding=padding or 0, bgcolor=bgcolor,
+                           side=ring(focus, ft.BorderSide(1, border) if border else None), overlay_color=ft.Colors.with_opacity(0.08, INK))
+    return ft.TextButton(content=content, on_click=on_click, style=style, width=width, disabled=disabled, tooltip=tooltip)
 
 
 def outline(focused=False):
@@ -273,11 +260,11 @@ def field(label, value="", password=False, helper=None, hint=None, width=None, e
                         content_padding=ft.Padding.symmetric(horizontal=14, vertical=14))
 
 
-def filter_chip(text, selected, on_click, color=None) -> ft.Container:
+def filter_chip(text, selected, on_click, color=None) -> ft.Control:
     parts = ([swatch(color)] if color else []) + [T(text, 13, ft.FontWeight.W_600, SURF if selected else INK)]
-    return ft.Container(ft.Row(parts, spacing=7, tight=True), padding=ft.Padding.symmetric(horizontal=13, vertical=7),
-                        border_radius=9, bgcolor=INK if selected else SURF, border=ft.Border.all(1, INK if selected else LINE),
-                        on_click=on_click, ink=True)
+    return ft.Semantics(content=pressable(ft.Row(parts, spacing=7, tight=True), on_click, 9, INK if selected else SURF,
+                                  INK if selected else LINE, padding=ft.Padding.symmetric(horizontal=13, vertical=7)),
+                        selected=selected)
 
 
 def tag(text) -> ft.Container:
@@ -341,34 +328,43 @@ def what_to_do(status: str, errors) -> str:
     return "See the log for details, then scan again."
 
 
+def mark(size=52) -> ft.Control:
+    """The Binday mark. The tile is navy like the rail: a hairline on its edge keeps its shape there
+    (tile = 13..243 of 256 px, corner radius 200/1024 of the full mark)."""
+    k = size / 52
+    return ft.Stack(width=size, height=size, controls=[
+        ft.Image(src="brand/mark-256.png", width=size, height=size, tooltip="Binday for Mattermost",
+                 semantics_label="Binday for Mattermost"),
+        ft.Container(left=2.6 * k, top=2.6 * k, width=46.8 * k, height=46.8 * k, border_radius=10.2 * k,
+                     border=ft.Border.all(1, ft.Colors.with_opacity(0.35, RAIL_INK)))])
+
+
+def notice(page: ft.Page, icon, title: str, text: str, body=(), action=None) -> None:
+    """A whole-page message on the ground: the password gate, a missing password, another tab in charge."""
+    page.controls.clear()
+    width = min(460, (page.width or 1280) - 48)
+    page.add(ft.Container(expand=True, alignment=ft.Alignment(0, 0), padding=24, content=panel(width=width, padding=28, content=ft.Column(
+        tight=True, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
+            ft.Row([mark(44), ft.Container(expand=True), ft.Icon(icon, size=22, color=INK2)]),
+            ft.Container(height=22), T(title, 22, ft.FontWeight.W_800, INK), ft.Container(height=6), T(text, 15, color=INK2),
+            *[ft.Container(c, margin=ft.Margin.only(top=20)) for c in body],
+            *([ft.Container(ft.Row([action], alignment=ft.MainAxisAlignment.END), margin=ft.Margin.only(top=24))] if action else [])]))))
+    page.update()
+
+
 # ---------------------------------------------------------------- the app
 
 class PurgeApp:
     def __init__(self, page: ft.Page, demo: bool = False):
-        self.page, self.demo = page, demo
+        self.demo = demo
+        self.page = None
+        self.settings = core.Settings.from_env()
         self.sess = None
         self.step, self.max_step, self.locked = 0, 0, False
         self.server_name, self.server_state = "", ""
         self._last_paint = 0.0
-        # connect
-        self.checks, self.connecting = [], False
-        self.tests, self.testing = {}, set()  # per-section Test results: {"server"|"database"|"mmctl": rows}
-        self.f_profile = ft.Dropdown(label="Profile", width=230, dense=True, border=borders(),
-                                     leading_icon=ft.Icons.BOOKMARK_BORDER_ROUNDED,
-                                     on_select=lambda e: self._load_profile(self.f_profile.value))
-        self.f_ssh = field("SSH login", hint="root@chat.example.org")
-        self.f_ssh_pw = field("SSH password", password=True, helper="Leave empty to use your SSH key or agent")
-        self.f_ssh_key = field("SSH key file (optional)", hint="~/.ssh/id_ed25519")
-        self.f_data = field("Mattermost data directory", "/opt/mattermost/data")
-        self.f_container = field("Docker container", "mattermost")
-        self.sw_tunnel = ft.Switch(value=True, active_color=C.ON_PRIMARY, active_track_color=PRIMARY)
-        self.f_db_host = field("Host (seen from server)", "127.0.0.1", expand=True)
-        self.f_db_port = field("Port", "5432", width=96)
-        self.f_db_name = field("Database", "mattermost")
-        self.f_db_user = field("User", "mmuser", expand=True)
-        self.f_db_pw = field("Password", password=True, expand=True)
-        self.f_mm_server = field("Server URL", hint="http://localhost:8065", expand=True)
-        self.f_mm_token = field("Access token", password=True, expand=True)
+        # connect: every section's latest check rows, {"files"|"database"|"mmctl": [(ok, title, detail)]}
+        self.results, self.testing, self.connecting = {}, set(), False
         # scan
         self.kinds = set(KIND) - {"history", "untracked"}  # opt in: edit history changes what users see,
         self.nested = []                                    # and untracked files are judged from the disk alone
@@ -377,52 +373,65 @@ class PurgeApp:
         self.found = []
         self.scan_done_kinds = set()
         self.items = []
-        self.deletion_enabled = None
+        self.deletion_enabled, self.post_problem = None, None
         # review
         self.rows, self.selected = [], set()
         self.filter_kind, self.search = None, ""
         self.vacuum_after = False
-        self.f_search = field(None, hint="Filter by name", width=180)
-        self.f_search.prefix_icon = ft.Icons.SEARCH_ROUNDED
-        self.f_search.content_padding = ft.Padding.symmetric(horizontal=12, vertical=8)
-        self.f_search.on_change = self._on_search
         # collect / results
         self.route, self.route_status, self.current = [], {}, None
         self.collect_started, self.result = 0.0, None
         self.storage_before = self.storage_after = 0
         self.results_filter, self.vacuum_ran = "problems", False
-
-        self.body = ft.Container(expand=True, padding=ft.Padding.only(left=40, right=40, top=32, bottom=20))
-        self.rail = ft.Container(width=104, bgcolor=RAIL, padding=ft.Padding.only(top=18, bottom=16))
-        page.add(ft.Row([self.rail, self.body], spacing=0, expand=True,
-                        vertical_alignment=ft.CrossAxisAlignment.STRETCH))
-        if demo:  # made-up values only: never real profiles or keychain secrets (screenshots, privacy)
-            self._fill({"ssh": "root@chat.example.org", "data_dir": "/opt/mattermost/data", "container": "mattermost",
-                        "db_host": "127.0.0.1", "db_port": "5432", "db_name": "mattermost", "db_user": "mmuser",
-                        "db_password": "demo-password", "ssh_password": ""})
-            self.f_profile.options = [ft.DropdownOption(key="prod-chat", text="prod-chat")]
-            self.f_profile.value = "prod-chat"
-        else:
-            self._refresh_profiles()
-        self.paint()
+        self.attach(page)
+        self._on_connect()  # read-only: the setup is checked as soon as Binday opens
 
     # ----------------------------------------------------------------- plumbing
+    def attach(self, page: ft.Page):
+        """Show the app on this tab. The tab it was on before gets a note and a way to take it back."""
+        old, self.page = self.page, page
+        self.f_search = field(None, hint="Filter by name", width=180, value=self.search)
+        self.f_search.prefix_icon = ft.Icons.SEARCH_ROUNDED
+        self.f_search.content_padding = ft.Padding.symmetric(horizontal=12, vertical=8)
+        self.f_search.on_change = self._on_search
+        self.body = ft.Container(expand=True, padding=ft.Padding.only(left=40, right=40, top=32, bottom=20))
+        self.rail = ft.Container(width=104, bgcolor=RAIL, padding=ft.Padding.only(top=18, bottom=16))
+        self.frame = ft.Container(ft.Row([self.rail, self.body], spacing=0, vertical_alignment=ft.CrossAxisAlignment.STRETCH))
+        page.controls.clear()
+        page.add(ft.Row([self.frame], scroll=ft.ScrollMode.ALWAYS, expand=True, vertical_alignment=ft.CrossAxisAlignment.STRETCH))
+        self.paint()
+        if old is not None and old is not page:
+            try:
+                old.pop_dialog()  # a half-typed confirmation must not stay live on the old tab
+            except Exception:
+                pass
+            notice(old, ft.Icons.TAB_ROUNDED, "Binday is open in another tab",
+                   "One tab drives Binday at a time, so two people can't delete at once. "
+                   "Anything running carries on there.",
+                   action=btn("Use Binday here", ft.Icons.ARROW_FORWARD_ROUNDED, lambda e: self.attach(old)))
+
     def paint(self, force=True):
-        """Rebuild the current screen. Progress callbacks pass force=False and are throttled."""
+        """Rebuild the current screen. Progress callbacks pass force=False and are throttled.
+        Never raises: a closed tab must not stop a scan or a deletion running on the server."""
         now = time.monotonic()
         if not force and now - self._last_paint < 0.4:
             return
         self._last_paint = now
-        self.rail.content = self._rail()
-        self.body.content = [self._connect, self._scan, self._review, self._collect][self.step]()
-        self.page.update()
+        try:
+            self.frame.width = max(self.page.width or 1280, MIN_W)
+            self.rail.content = self._rail()
+            self.body.content = [self._connect, self._scan, self._review, self._collect][self.step]()
+            self.page.update()
+        except Exception:
+            logging.debug("Repaint skipped", exc_info=True)
+
+    def _short(self) -> bool:
+        return (self.page.height or 800) < SHORT_H
 
     def go(self, step):
         if self.locked or step > self.max_step:
             return
         self.step = step
-        self.rail.content = self._rail()
-        self.rail.update()
         self.paint()
 
     def toast(self, msg):
@@ -441,187 +450,143 @@ class PurgeApp:
             else:
                 num = T(i + 1, 26, ft.FontWeight.W_800, C.WHITE if on else RAIL_DIM)
             color = C.WHITE if on else (RAIL_INK if done else RAIL_DIM)
-            steps.append(ft.Container(
-                ft.Column([ft.Container(num, height=30, alignment=ft.Alignment(0, 0)), T(name, 12, ft.FontWeight.W_600, color)],
-                          spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-                width=84, padding=ft.Padding.symmetric(vertical=10), border_radius=14,
-                bgcolor=RAIL_ACTIVE if on else None, on_click=(lambda e, s=i: self.go(s)) if not on else None,
-                tooltip=None if i <= self.max_step else "Finish the previous step first"))
+            face = ft.Column([ft.Container(num, height=30, alignment=ft.Alignment(0, 0)), T(name, 12, ft.FontWeight.W_600, color)],
+                             spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+            steps.append(ft.Semantics(content=pressable(
+                ft.Container(face, padding=ft.Padding.symmetric(vertical=10)), (lambda e, s=i: self.go(s)), 14,
+                RAIL_ACTIVE if on else None, focus=RAIL_INK, width=84,
+                disabled=self.locked or i > self.max_step,
+                tooltip=None if i <= self.max_step else "Finish the previous step first"), selected=on, label=f"Step {i + 1}: {name}"))
         status = []
         if self.server_name:
-            status = [ft.Container(width=8, height=8, border_radius=4, bgcolor="#5FD39A" if self.server_state == "connected" else RAIL_INK),
+            status = [ft.Container(width=8, height=8, border_radius=4, bgcolor=SIGNAL if self.server_state == "connected" else RAIL_INK),
                       ft.Container(T(self.server_name, 12, ft.FontWeight.W_600, RAIL_INK, text_align=ft.TextAlign.CENTER,
                                      max_lines=1, overflow=ft.TextOverflow.ELLIPSIS), width=88, tooltip=self.server_name),
                       T(self.server_state, 11, color=RAIL_DIM)]
         return ft.Column(horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=4, controls=[
-            ft.Container(ft.Stack(width=52, height=52, controls=[
-                ft.Image(src="brand/mark-256.png", width=52, height=52, tooltip="Binday for Mattermost"),
-                # the mark's navy tile sits on the navy rail: a hairline on the tile edge keeps its shape
-                # (tile = 13..243 of 256 px, corner radius 200/1024 of the full mark)
-                ft.Container(left=2.6, top=2.6, width=46.8, height=46.8, border_radius=10.2,
-                             border=ft.Border.all(1, ft.Colors.with_opacity(0.35, RAIL_INK)))]),
-                         margin=ft.Margin.only(bottom=18)),
+            ft.Container(mark(), margin=ft.Margin.only(bottom=18)),
             *steps, ft.Container(expand=True),
             ft.Column(status, spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER, width=88)])
 
     # ----------------------------------------------------------------- 1. Connect
-    def _connect(self) -> ft.Control:
-        server = panel(ft.Column(spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
-            self._section_head(ft.Icons.DNS_OUTLINED, "Server", "server"), self.f_ssh, self.f_ssh_pw, self.f_ssh_key,
-            self.f_data, self.f_container]),
-            padding=20, expand=True)
-        database = panel(ft.Column(spacing=18, horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
-            self._section_head(ft.Icons.STORAGE_ROUNDED, "Database", "database"),
-            ft.Row([self.sw_tunnel, ft.Column([T("Go through the SSH connection", weight=ft.FontWeight.W_600, color=INK),
-                                               T("The database doesn't need to be reachable from this computer", 12, color=INK2)],
-                                              spacing=1, expand=True)], spacing=12),
-            ft.Row([self.f_db_host, self.f_db_port], spacing=12), self.f_db_name,
-            ft.Row([self.f_db_user, self.f_db_pw], spacing=12)]),
-            padding=20, expand=True)
-        mmctl = panel(ft.Column(spacing=16, horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
-            ft.Row([section_title(ft.Icons.TERMINAL_ROUNDED, "mmctl login"),
-                    ft.Container(T("Optional. Only needed if mmctl inside the container isn't logged in already.", 13, color=INK2,
-                                   max_lines=1, overflow=ft.TextOverflow.ELLIPSIS), expand=True),
-                    *self._section_badge("mmctl"), self._test_button("mmctl")], spacing=12),
-            ft.Row([self.f_mm_server, self.f_mm_token], spacing=12)]), padding=20)
+    SECTIONS = (("files", ft.Icons.FOLDER_OUTLINED, "Data directory"), ("database", ft.Icons.STORAGE_ROUNDED, "Database"),
+                ("mmctl", ft.Icons.TERMINAL_ROUNDED, "mmctl"))
+    TEST_NAMES = {k: name for k, _, name in SECTIONS}
+    TESTS = {"files": "test_files", "database": "test_database", "mmctl": "test_mmctl"}
 
+    def _setting_rows(self, key) -> list:
+        """What this section is set to: (label, value)."""
+        s = self.settings
+        if key == "files":
+            return [("Path", s.data_dir), ("Binday runs as", core._uid())]
+        if key == "database":
+            try:
+                pw = "Set" if core.psycopg2.extensions.parse_dsn(s.pg).get("password") else "Not set"
+            except Exception:
+                pw = "–"
+            return [("Connection", s.db_label() if s.pg else "Not set"), ("Password", pw)]
+        return [("Local-mode socket", os.environ.get("MMCTL_LOCAL_SOCKET_PATH") or SOCKET_DEFAULT),
+                ("Login instead", f"{s.mm_server} · token {'set' if s.mm_token else 'not set'}" if s.mm_server else
+                 "Not set (only needed without local mode)")]
+
+    def _section(self, key, icon, title, grow=True) -> ft.Control:
+        rows = []
+        for label, value in self._setting_rows(key):
+            rows.append(ft.Container(ft.Column([
+                T(label, 12, ft.FontWeight.W_600, INK2),
+                T(value, color=INK, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                  tooltip=value if len(value) > 36 else None)], spacing=2),
+                padding=ft.Padding.symmetric(vertical=10), border=ft.Border.only(top=ft.BorderSide(1, LINE2))))
+        return panel(ft.Column(spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
+            ft.Container(ft.Row([section_title(icon, title), ft.Container(expand=True), *self._section_badge(key),
+                                 self._test_button(key)], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                         padding=ft.Padding.only(bottom=10)),
+            *rows]), padding=20, expand=grow)
+
+    def _connect(self) -> ft.Control:
+        (files, database), mmctl = (self._section(*s) for s in self.SECTIONS[:2]), self._section(*self.SECTIONS[2], grow=False)
         check_rows = []
-        for title, rows in self._status_groups():
-            if rows == "testing":
-                check_rows.append(ft.Container(ft.Row([spinner(18, PRIMARY), T(f"Testing {title.lower()}…", color=INK2)], spacing=12),
+        for key, _, name in self.SECTIONS:
+            if key in self.testing:
+                check_rows.append(ft.Container(ft.Row([spinner(18, PRIMARY), T(f"Checking {name}…", color=INK2)], spacing=12),
                                                padding=ft.Padding.symmetric(vertical=11), border=ft.Border.only(bottom=ft.BorderSide(1, LINE2))))
-            elif title:  # a section test: one summary row, details on hover
-                ok, head, detail, hover = self._summary(title, rows)
-                check_rows.append(ft.Container(self._check_row(ok, head, detail), tooltip=hover))
             else:
-                check_rows += [self._check_row(*c) for c in rows]
+                check_rows += [self._check_row(*c) for c in self.results.get(key, [])]
         if not check_rows:
-            check_rows = [T("Fill in the server and database, then connect, or test each section on its own. "
-                            "Nothing is changed on the server.", 13, color=INK2)]
-        if self.connecting:
-            check_rows = [ft.Row([spinner(18, PRIMARY), T("Connecting…", color=INK2)])]
+            check_rows = [T("Binday checks the data directory, the database and mmctl. Nothing on the server changes.", 13, color=INK2)]
         connected = self.max_step >= 1 and not self.connecting
         wide = (self.page.width or 1280) >= 1200  # logical px: three columns; narrower windows stack
         status = panel(ft.Column(spacing=0, controls=[
-            section_title(ft.Icons.LAN_OUTLINED, "Connection"), ft.Container(height=8), ft.Column(check_rows, spacing=0)]),
+            section_title(ft.Icons.LAN_OUTLINED, "Checks"), ft.Container(height=8), ft.Column(check_rows, spacing=0)]),
             width=340 if wide else None)
         stretch = ft.CrossAxisAlignment.STRETCH
-        forms = ft.Row([server, database], spacing=GAP, vertical_alignment=stretch, intrinsic_height=True)
+        forms = ft.Row([files, database], spacing=GAP, vertical_alignment=stretch, intrinsic_height=True)
         if wide:
-            body = [ft.Row([ft.Column([forms, mmctl], spacing=GAP, expand=True), status], spacing=GAP,
-                           vertical_alignment=stretch, intrinsic_height=True)]
-        else:  # narrow: the connection result rides above the form as a strip of chips, so it's never below the fold
-            body = ([self._check_strip()] if (self.checks or self.connecting or self.tests or self.testing) else []) + [forms, mmctl]
-        head = title_row("Connect to your server", "Works over SSH. Nothing on the server changes until you confirm a deletion.",
-                         [self.f_profile, btn("Save", ft.Icons.SAVE_OUTLINED, self._save_profile, "outline", small=True),
-                          btn("New", ft.Icons.ADD_ROUNDED, self._new_profile, "text", small=True)])
+            body = [ft.Row([ft.Column([forms, mmctl], spacing=GAP, expand=True, horizontal_alignment=stretch), status],
+                           spacing=GAP, vertical_alignment=ft.CrossAxisAlignment.START)]
+        else:  # narrow: the result rides above the settings as a strip of chips, so it's never below the fold
+            body = ([self._check_strip()] if (self.results or self.testing) else []) + [forms, mmctl]
+        head = title_row("Check the setup", "Binday runs next to Mattermost. Nothing on the server changes until you confirm a deletion.")
         return screen(head, body, scroll=True,
-                      left=[note(ft.Icons.KEY_OUTLINED, "Saved profiles keep passwords in your OS keychain, never in plain text.")],
-                      right=[btn("Reconnect" if connected else "Connect",
+                      right=[btn("Check again" if connected else "Connect",
                                  ft.Icons.REFRESH_ROUNDED if connected else ft.Icons.POWER_ROUNDED,
-                                 self._on_connect, "outline" if connected else "fill", disabled=self.connecting),
+                                 self._on_connect, "outline" if connected else "fill", disabled=self.connecting or self.locked),
                              *([btn("Continue", ft.Icons.ARROW_FORWARD_ROUNDED, lambda e: self.go(1))] if connected else [])])
 
-    # ---- per-section Test buttons
-    def _section_head(self, icon, title, key) -> ft.Control:
-        return ft.Row([section_title(icon, title), ft.Container(expand=True), *self._section_badge(key), self._test_button(key)],
-                      vertical_alignment=ft.CrossAxisAlignment.CENTER)
-
+    # ---- per-section Check buttons
     def _test_button(self, key) -> ft.Control:
         if key in self.testing:
-            return ft.Row([spinner(16, PRIMARY), T("Testing…", 13, ft.FontWeight.W_600, INK2)], spacing=8, tight=True)
-        return btn("Test", ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED, lambda e, k=key: self._on_test(k), "outline", small=True,
+            return ft.Row([spinner(16, PRIMARY), T("Checking…", 13, ft.FontWeight.W_600, INK2)], spacing=8, tight=True)
+        return btn("Check", ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED, lambda e, k=key: self._on_test(k), "outline", small=True,
                    disabled=self.connecting)
 
-    CONNECT_ROWS = {"server": ("SSH connected", "Data directory found"), "database": ("Database reachable",),
-                    "mmctl": ("mmctl works", "mmctl failed")}
-
-    def _section_rows(self, key) -> list:
-        """This section's latest result: its own test, else its rows from Connect, else (mmctl) the Server test's mmctl row."""
-        if key in self.testing:
-            return []
-        if self.tests.get(key):
-            return self.tests[key]
-        rows = [c for c in self.checks if c[1] in self.CONNECT_ROWS[key]] if not self.connecting else []
-        if not rows and key == "mmctl":
-            rows = [r for r in self.tests.get("server", []) if r[1].startswith("mmctl")]
-        return rows
-
     def _section_badge(self, key) -> list:
-        """A small Passed / Failed / Check mark beside a section's Test button (same row, so panel heights don't move)."""
-        rows = self._section_rows(key)
+        """A small Passed / Failed / Warning mark beside a section's button (same row, so panel heights don't move)."""
+        rows = [] if key in self.testing else self.results.get(key, [])
         if not rows:
             return []
         ok, _, _, hover = self._summary(self.TEST_NAMES[key], rows)
         icon, color, word = {True: (ft.Icons.CHECK_CIRCLE_ROUNDED, OK, "Passed"), False: (ft.Icons.CANCEL_OUTLINED, INK, "Failed"),
-                             None: (ft.Icons.WARNING_AMBER_ROUNDED, INK, "Check")}[ok]
+                             None: (ft.Icons.WARNING_AMBER_ROUNDED, INK, "Warning")}[ok]
         return [ft.Container(ft.Row([ft.Icon(icon, color=color, size=18), T(word, 13, ft.FontWeight.W_600, INK)], spacing=6, tight=True),
                              tooltip=hover)]
 
-    TEST_NAMES = {"server": "Server", "database": "Database", "mmctl": "mmctl login"}
-
     @staticmethod
     def _summary(name, rows):
-        """One check row for a section test: all passed, or the first problem; every row's detail on hover."""
+        """One line for a section: all passed, or the first problem; every row's detail on hover."""
         bad = [r for r in rows if r[0] is False] or [r for r in rows if r[0] is None]
         hover = chr(10).join(f"{'✓' if ok else '!' if ok is None else '✗'} {t}: {d}" for ok, t, d in rows)
         if not bad:
-            return True, f"{name}: all {len(rows)} checks passed", ", ".join(t for _, t, _ in rows), hover
+            return True, f"{name}: {len(rows)} check{'s' if len(rows) != 1 else ''} passed", ", ".join(t for _, t, _ in rows), hover
         ok, title, detail = bad[0]
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
-        return ok, f"{name}: {title}{more}", detail, hover
-
-    def _status_groups(self) -> list:
-        """(group title or None, rows) for the Connection panel: the full connect, then each section's own test."""
-        groups = [(None, self.checks)] if self.checks else []
-        for key, name in self.TEST_NAMES.items():
-            if key in self.testing:
-                groups.append((name, "testing"))
-            elif self.tests.get(key):
-                groups.append((name, self.tests[key]))
-        return groups
+        head = title if title.lower().startswith(name.lower()) else f"{name}: {title}"  # no "Database: Database …"
+        return ok, head + more, detail, hover
 
     def _on_test(self, key):
-        form = self._form()
-        need = {"server": ("ssh", "data_dir"), "database": ("db_name", "db_user") + (("ssh",) if form["db_via_ssh"] else ()),
-                "mmctl": ("ssh",)}[key]
-        fields = {"ssh": self.f_ssh, "data_dir": self.f_data, "db_name": self.f_db_name, "db_user": self.f_db_user}
-        missing = [k for k in need if not form[k]]
-        for k in need:
-            fields[k].error = "Required" if k in missing else None
-        if missing:
-            self.paint()
-            return
         self.testing.add(key)
-        self.tests.pop(key, None)
         self.paint()
-        self.page.run_thread(self._test_worker, key, form)
+        self.page.run_thread(self._test_worker, key)
 
-    def _test_worker(self, key, form):
-        fn = {"server": core.test_server, "database": core.test_database, "mmctl": core.test_mmctl}[key]
+    def _test_worker(self, key):
         try:
-            self.tests[key] = fn(self._settings(form))
+            self.results[key] = getattr(core, self.TESTS[key])(self.settings)
         except Exception as ex:
-            logging.exception("Test %s failed", key)
-            self.tests[key] = [(False, "Test failed", str(ex).splitlines()[0] if str(ex) else type(ex).__name__)]
+            logging.exception("Check %s failed", key)
+            self.results[key] = [(False, "Check failed", core._short(ex))]
         self.testing.discard(key)
         self.paint()
 
     def _check_strip(self) -> ft.Control:
-        if self.connecting:
-            chips = [(spinner(16, PRIMARY), "Connecting…", None)]
-        else:
-            icons = {True: (ft.Icons.CHECK_CIRCLE_ROUNDED, OK), False: (ft.Icons.CANCEL_OUTLINED, INK),
-                     None: (ft.Icons.WARNING_AMBER_ROUNDED, INK)}
-            chips = []
-            for group, rows in self._status_groups():
-                if rows == "testing":
-                    chips.append((spinner(16, PRIMARY), f"Testing {group.lower()}…", None))
-                elif group:
-                    ok, head, _, hover = self._summary(group, rows)
-                    chips.append((ft.Icon(icons[ok][0], color=icons[ok][1], size=18), head, hover))
-                else:
-                    chips += [(ft.Icon(icons[ok][0], color=icons[ok][1], size=18), title, detail) for ok, title, detail in rows]
+        icons = {True: (ft.Icons.CHECK_CIRCLE_ROUNDED, OK), False: (ft.Icons.CANCEL_OUTLINED, INK),
+                 None: (ft.Icons.WARNING_AMBER_ROUNDED, INK)}
+        chips = []
+        for key, _, name in self.SECTIONS:
+            if key in self.testing:
+                chips.append((spinner(16, PRIMARY), f"Checking {name}…", None))
+            elif self.results.get(key):
+                ok, head, _, hover = self._summary(name, self.results[key])
+                chips.append((ft.Icon(icons[ok][0], color=icons[ok][1], size=18), head, hover))
         return ft.Row(wrap=True, spacing=8, run_spacing=8, controls=[
             ft.Container(ft.Row([icon, T(title, 13, ft.FontWeight.W_600, INK)], spacing=8, tight=True), tooltip=detail,
                          padding=ft.Padding.symmetric(horizontal=12, vertical=8), border_radius=10, bgcolor=SURF,
@@ -633,122 +598,40 @@ class PurgeApp:
                        None: (ft.Icons.WARNING_AMBER_ROUNDED, INK)}[ok]
         return ft.Container(ft.Row([ft.Icon(icon, color=color, size=21),
                                     ft.Column([T(title, weight=ft.FontWeight.W_600, color=INK),
-                                               T(detail, 13, color=INK2, selectable=True)], spacing=1, expand=True)],
+                                               T(detail, 13, color=INK2)], spacing=1, expand=True)],
                                    spacing=12, vertical_alignment=ft.CrossAxisAlignment.START),
                             padding=ft.Padding.symmetric(vertical=11), border=ft.Border.only(bottom=ft.BorderSide(1, LINE2)))
-
-    def _form(self) -> dict:
-        return {"ssh": self.f_ssh.value.strip(), "ssh_password": self.f_ssh_pw.value, "ssh_key": self.f_ssh_key.value.strip(),
-                "data_dir": self.f_data.value.strip(),
-                "container": self.f_container.value.strip() or "mattermost", "db_via_ssh": self.sw_tunnel.value,
-                "db_host": self.f_db_host.value.strip(), "db_port": self.f_db_port.value.strip(),
-                "db_name": self.f_db_name.value.strip(), "db_user": self.f_db_user.value.strip(),
-                "db_password": self.f_db_pw.value, "mm_server": self.f_mm_server.value.strip(), "mm_token": self.f_mm_token.value}
-
-    def _fill(self, d: dict):
-        self.f_ssh.value, self.f_ssh_pw.value = d.get("ssh", ""), d.get("ssh_password", "")
-        self.f_ssh_key.value = d.get("ssh_key", "")
-        self.f_data.value, self.f_container.value = d.get("data_dir", "/opt/mattermost/data"), d.get("container", "mattermost")
-        self.sw_tunnel.value = d.get("db_via_ssh", True)
-        self.f_db_host.value, self.f_db_port.value = d.get("db_host", "127.0.0.1"), d.get("db_port", "5432")
-        self.f_db_name.value, self.f_db_user.value = d.get("db_name", "mattermost"), d.get("db_user", "mmuser")
-        self.f_db_pw.value = d.get("db_password", "")
-        self.f_mm_server.value, self.f_mm_token.value = d.get("mm_server", ""), d.get("mm_token", "")
-
-    def _refresh_profiles(self):
-        profiles = load_profiles()
-        self.f_profile.options = [ft.DropdownOption(key=n, text=n) for n in sorted(profiles)]
-        if profiles and not self.f_ssh.value:
-            self._load_profile(sorted(profiles)[0], paint=False)
-
-    def _load_profile(self, name, paint=True):
-        data = load_profiles().get(name)
-        if data:
-            self._fill({**data, **{k: get_secret(name, k) for k in SECRETS}})
-            self.f_profile.value = name
-            if paint:
-                self.paint()
-
-    def _profile_name(self) -> str:
-        return self.f_profile.value or (self.f_ssh.value.split("@")[-1].split(":")[0] if self.f_ssh.value else "default")
-
-    def _save_profile(self, e=None):
-        if self.demo:
-            self.toast("Demo mode: profiles aren't saved.")
-            return
-        name, form = self._profile_name(), self._form()
-        profiles = load_profiles()
-        profiles[name] = {k: v for k, v in form.items() if k not in SECRETS}
-        save_profiles(profiles)
-        stored = all(set_secret(name, k, form[k]) for k in SECRETS)
-        self._refresh_profiles()
-        self.f_profile.value = name
-        self.paint()
-        self.toast(f"Saved “{name}”." + ("" if stored else " No system keychain found, so passwords were not saved."))
-
-    def _new_profile(self, e=None):
-        self.f_profile.value = None
-        self._fill({})
-        self.paint()
 
     def _on_connect(self, e=None):
         if self.scanning or self.locked or self.connecting:
             return
-        form, missing = self._form(), False
-        for fld, key in ((self.f_ssh, "ssh"), (self.f_data, "data_dir"), (self.f_db_name, "db_name"), (self.f_db_user, "db_user")):
-            fld.error = None if form[key] else "Required"
-            missing = missing or not form[key]
-        if missing:
-            self.paint()
-            return
-        self.connecting, self.checks, self.max_step = True, [], 0
-        self.tests.clear()
+        self.connecting, self.max_step = True, 0
+        self.testing = {k for k, _, _ in self.SECTIONS}
         self.paint()
-        self.page.run_thread(self._connect_worker, form)
+        self.page.run_thread(self._connect_worker)
 
-    @staticmethod
-    def _settings(form) -> "core.Settings":
-        return core.Settings(
-            ssh=form["ssh"], ssh_password=form["ssh_password"], ssh_key=os.path.expanduser(form["ssh_key"]) if form["ssh_key"] else None,
-            remote_data_dir=form["data_dir"],
-            container=form["container"], db_via_ssh=form["db_via_ssh"],
-            pg={"host": form["db_host"], "port": form["db_port"], "dbname": form["db_name"],
-                "user": form["db_user"], "password": form["db_password"]},
-            mm_server=form["mm_server"] or None, mm_token=form["mm_token"] or None)
-
-    def _connect_worker(self, form):
+    def _connect_worker(self):
         if self.sess:
             self.sess.close()
             self.sess = None
-        settings = self._settings(form)
-        checks = []
+        for key in self.TESTS:
+            self._test_worker(key)
+        ready = all(ok is not False for ok, _, _ in self.results["files"] + self.results["database"])
         try:
-            self.sess = core.Session(settings)
-            auth = "password" if form["ssh_password"] else ("key file" if form["ssh_key"] else "key from agent")
-            checks.append((True, "SSH connected", f"{form['ssh']} · {auth}"))
-            checks.append((True, "Database reachable", f"{form['db_name']} · schema {self.sess.schema}"
-                                                      + (" · via SSH" if form["db_via_ssh"] else "")))
-            try:
-                teams = core.mmctl_team_names(self.sess)
-                checks.append((True, "mmctl works", f"container {form['container']} · {len(teams)} teams"))
-            except Exception as ex:
-                checks.append((False, "mmctl failed", str(ex).splitlines()[0]))
-            self.deletion_enabled = core.channel_deletion_enabled(self.sess)
-            checks.append((True, "Channel deletion is on", "EnableAPIChannelDeletion = true") if self.deletion_enabled else
-                          (None, "Channel deletion is off", "Archived channels can be scanned but not deleted. Set "
-                                                            "ServiceSettings.EnableAPIChannelDeletion = true and reconnect."))
-            self.post_problem = core.post_deletion_problem(self.sess)
-            if self.post_problem:
-                checks.append((None, core.POST_DELETION_TITLE, self.post_problem))
-            self.storage_before = core.storage_usage(self.sess)
-            checks.append((True, "Data directory found", f"{gb(self.storage_before)} in use"))
-            self.server_name, self.server_state = self._profile_name(), "connected"
-            self.max_step, self.items, self.rows, self.found, self.nested, self.selected = 1, [], [], [], [], set()
+            if ready:
+                self.sess = core.Session(self.settings)
+                self.deletion_enabled = core.channel_deletion_enabled(self.sess)
+                self.post_problem = core.post_deletion_problem(self.sess)
+                self.storage_before = core.storage_usage(self.sess)
+                self.server_name, self.server_state = core.site_name(self.sess), "connected"
+                self.max_step, self.items, self.rows, self.found, self.nested, self.selected = 1, [], [], [], [], set()
+            else:
+                self.server_name = ""
         except Exception as ex:
             logging.exception("Connect failed")
-            checks.append((False, "Couldn't connect", str(ex).splitlines()[0] if str(ex) else type(ex).__name__))
+            self.results["database"] = self.results["database"] + [(False, "Couldn't connect", core._short(ex))]
             self.server_name = ""
-        self.checks, self.connecting = checks, False
+        self.connecting = False
         self.paint()
 
     # ----------------------------------------------------------------- 2. Scan
@@ -971,17 +854,18 @@ class PurgeApp:
         tbl = table(["Plan", "Name", "Bin", "Location", "Files", "Size"], drows, checkbox=True,
                     on_select_all=lambda e: self._select_all(not self._all_visible_selected()))
         orphan_note = " · each leftover and database bin is one row" if any(counts[k] for k in GROUPED) else ""
+        short = self._short()
         table_panel = panel(ft.Column(spacing=0, expand=True, controls=[
             ft.Column([ft.Row([tbl])], scroll=ft.ScrollMode.AUTO, expand=True),
             footer(ft.Icons.SWAP_VERT_ROUNDED, f"{shown} of {len(self.rows)} rows{' · scroll for more' if shown > 8 else ''}{orphan_note}")]),
-            padding=0, expand=True)
+            padding=0, expand=not short, height=360 if short else None)
         if not self.rows:
             table_panel = panel(ft.Container(T("Already collected. Scan again to see what's left." if getattr(self, "collected", False)
                                                else "Nothing to collect. Your server is tidy.", 15, color=INK2),
                                              alignment=ft.Alignment(0, 0)), expand=True)
 
         return screen(title_row("Review the load", f"{self.scan_msg}. Untick anything you want to keep. Largest first."),
-                      [load, toolbar, table_panel],
+                      [load, toolbar, table_panel], scroll=short,
                       left=[ft.Checkbox(value=self.vacuum_after, on_change=lambda e: setattr(self, "vacuum_after", e.control.value)),
                             T("Run VACUUM FULL afterwards", color=INK),
                             ft.Container(T("· shrinks the database file, locks the cleaned tables while it runs", color=INK2, max_lines=1,
@@ -1023,7 +907,7 @@ class PurgeApp:
             return
         size_str = gb(sum(i["bytes"] for i in sel))
         no_channels = self.deletion_enabled is not True and any(i["kind"] == "channel" for i in sel)
-        no_posts = bool(getattr(self, "post_problem", None)) and any(i["kind"] in ("dm", "deleted") for i in sel)
+        no_posts = bool(self.post_problem) and any(i["kind"] in ("dm", "deleted") for i in sel)
         blocked = no_channels or no_posts
         lines = []
         tidy = [i for i in sel if i["kind"] in core.TIDY]
@@ -1033,7 +917,7 @@ class PurgeApp:
         for k, its, text in groups:
             if its:
                 size = f"≈ {gb(sum(i['db_bytes'] for i in its))} after VACUUM" if k in core.TIDY else gb(sum(i["bytes"] for i in its))
-                lines.append(ft.Container(ft.Row([chip(k), T(text or f"{count_of(its):,} {PLURAL[k]}", color=INK, expand=True, max_lines=1,
+                lines.append(ft.Container(ft.Row([chip(k), T(text or counted(k, count_of(its)), color=INK, expand=True, max_lines=1,
                                                               overflow=ft.TextOverflow.ELLIPSIS),
                                                   B(size, 14, INK)], spacing=12),
                                           padding=ft.Padding.symmetric(horizontal=14, vertical=6),
@@ -1044,7 +928,7 @@ class PurgeApp:
                                   padding=ft.Padding.symmetric(horizontal=14, vertical=11), bgcolor=SURF2))
         confirm = btn(f"Delete {size_str}", ft.Icons.DELETE_FOREVER_ROUNDED, None, "danger", disabled=True)
         ok_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, color=OK, visible=False)
-        typed = field("Type DELETE to confirm")
+        typed = field("Type DELETE to confirm", width=484)
         typed.disabled = blocked
         typed.suffix = ok_icon
         typed.autofocus = True
@@ -1064,9 +948,9 @@ class PurgeApp:
 
         typed.on_change, confirm.on_click = on_type, do_delete
         warn = ([self._check_row(None, "Channel deletion is off on the server",
-                                 "Untick archived channels, or set EnableAPIChannelDeletion = true and reconnect.")] if no_channels else []) + \
+                                 "Untick archived channels, or set EnableAPIChannelDeletion = true and check again.")] if no_channels else []) + \
                ([self._check_row(None, core.POST_DELETION_TITLE,
-                                 f"{getattr(self, 'post_problem', '')}. Untick DMs and deleted messages to go on.")] if no_posts else [])
+                                 f"{self.post_problem}. Untick DMs and deleted messages to go on.")] if no_posts else [])
         self.page.show_dialog(ft.AlertDialog(
             modal=True, bgcolor=SURF, barrier_color=ft.Colors.with_opacity(0.46, C.SCRIM),
             shape=ft.RoundedRectangleBorder(radius=22), content_padding=ft.Padding.only(left=28, right=28, top=26, bottom=8),
@@ -1075,9 +959,10 @@ class PurgeApp:
                     ft.Container(ft.Icon(ft.Icons.WARNING_ROUNDED, color=C.ON_ERROR_CONTAINER, size=28), width=48, height=48,
                                  border_radius=14, bgcolor=C.ERROR_CONTAINER, alignment=ft.Alignment(0, 0)),
                     ft.Column([T(f"Delete {len(sel):,} items for good?", 22, ft.FontWeight.W_800, INK),
-                               T(f"From {self.sess.s.ssh} · {self.sess.s.remote_data_dir}", color=INK2)], spacing=2, expand=True)]),
+                               T(f"From {self.server_name} · {self.settings.data_dir}", color=INK2)], spacing=2, expand=True)]),
                 ft.Container(ft.Column([  # many bins scroll inside the list; the total row stays put
-                    ft.Column(lines[:-1], spacing=0, scroll=ft.ScrollMode.AUTO, height=min(39 * (len(lines) - 1), 312)), lines[-1]],
+                    ft.Column(lines[:-1], spacing=0, scroll=ft.ScrollMode.AUTO, height=max(78, min(39 * (len(lines) - 1), 312, (self.page.height or 800) - 410
+                                       - 44 * self.vacuum_after - 62 * (no_channels + no_posts)))), lines[-1]],
                     spacing=0), border=ft.Border.all(1, LINE), border_radius=14, clip_behavior=ft.ClipBehavior.ANTI_ALIAS),
                 ft.Text(spans=[ft.TextSpan("Mattermost deletes the channels and messages through mmctl; Binday then removes the files and "
                                            "database rows left behind. ", ft.TextStyle(color=INK2)),
@@ -1199,7 +1084,7 @@ class PurgeApp:
 
         if running:
             elapsed = int(time.monotonic() - self.collect_started)
-            head = title_row("Collecting the load…", "Keep this window open. Each item is checked again right before it is deleted.")
+            head = title_row("Collecting the load…", "Each item is checked again right before it is deleted.")
             right = T(f"{done_items:,} of {len(planned):,} items · {elapsed // 60} min {elapsed % 60:02d} s", color=INK2)
             sub = "collected of " + gb(planned_b)
         else:
@@ -1224,7 +1109,9 @@ class PurgeApp:
                 (f"#{self.current:03d} · {row_name(cur_row)}" if cur_row else "Starting…")
             pct = done_items / len(planned) if planned else 1
             rows = []
-            for r in self.route:
+            at = next((n for n, r in enumerate(self.route) if r[0]["plan"] == self.current), 0)
+            first = max(0, at - 2)  # ponytail: a window, not scroll_to; DataRow has no key to scroll to
+            for r in self.route[first:]:
                 p = r[0]["plan"]
                 name = row_name(r)
                 st = self.route_status[p]
@@ -1240,9 +1127,10 @@ class PurgeApp:
                                      ft.ProgressBar(value=pct, width=160, color=PRIMARY, bgcolor=LINE2, bar_height=6, border_radius=3)], spacing=10),
                              padding=ft.Padding.symmetric(horizontal=16, vertical=12), border=ft.Border.only(bottom=ft.BorderSide(1, LINE))),
                 ft.Column([ft.Row([table(["Plan", "Item", "Bin", "Status", "Freed"], rows)])], scroll=ft.ScrollMode.AUTO, expand=True),
-                footer(ft.Icons.SWAP_VERT_ROUNDED, f"{queued} rows queued · scroll for more")]), padding=0, expand=True)
-            return screen(head, [load, route], left=[note(ft.Icons.LOCK_OUTLINE_ROUNDED,
-                          "Navigation is locked while collecting. Keep this window open: closing it interrupts the item being deleted.")])
+                footer(ft.Icons.SWAP_VERT_ROUNDED, (f"{first} finished above · " if first else "") + f"{queued} rows queued")]),
+                padding=0, expand=not self._short(), height=320 if self._short() else None)
+            return screen(head, [load, route], scroll=self._short(), left=[note(ft.Icons.LOCK_OUTLINE_ROUNDED,
+                          "Navigation is locked while collecting. The run continues on the server if you close this tab; open Binday again to follow it.")])
 
         # results
         problems = [(r, self.route_status[r[0]["plan"]]) for r in self.route
@@ -1284,9 +1172,21 @@ class PurgeApp:
                              "It locks the tables Binday cleaned while it runs, so do it in a maintenance window.", color=INK2)], spacing=2, expand=True),
                 btn("Run VACUUM FULL…", ft.Icons.COMPRESS_ROUNDED, self._on_vacuum, "outline", disabled=self.locked)]),
                 padding=20))
-        return screen(head, blocks, scroll=True, left=[note(ft.Icons.DESCRIPTION_OUTLINED, f"Full details for every item: {LOG_SHOWN}")],
-                      right=[btn("Open log", ft.Icons.DESCRIPTION_OUTLINED, lambda e: webbrowser.open(LOG_FILE.as_uri()), "outline"),
+        return screen(head, blocks, scroll=True, left=[note(ft.Icons.DESCRIPTION_OUTLINED, f"Full details for every item are in the log, {LOG_SHOWN}")],
+                      right=[btn("Open log", ft.Icons.DESCRIPTION_OUTLINED, self._show_log, "outline"),
                              btn("Scan again", ft.Icons.RADAR_ROUNDED, self._scan_again)])
+
+    def _show_log(self, e=None):
+        try:
+            text = chr(10).join(LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]) or "The log is empty."
+        except OSError as ex:
+            text = f"Couldn't read the log: {ex}"
+        self.page.show_dialog(ft.AlertDialog(
+            modal=False, bgcolor=SURF, shape=ft.RoundedRectangleBorder(radius=22),
+            title=ft.Column([T("Log", 22, ft.FontWeight.W_800, INK), T(f"Last 400 lines of {LOG_SHOWN}", 13, color=INK2)], spacing=2, tight=True),
+            content=ft.Container(width=860, height=460, bgcolor=SURF2, border=ft.Border.all(1, LINE), border_radius=10, padding=14,
+                                 content=ft.ListView([T(text, 12, color=INK, selectable=True)], auto_scroll=True)),
+            actions=[btn("Close", None, lambda ev: self.page.pop_dialog(), "text")]))
 
     def _set_results_filter(self, f):
         self.results_filter = f
@@ -1330,30 +1230,91 @@ class PurgeApp:
                      btn("Run VACUUM FULL", ft.Icons.COMPRESS_ROUNDED, run)]))
 
 
+APP = None
+_APP_LOCK = threading.Lock()
+
+
+def open_app(page: ft.Page, demo: bool) -> None:
+    global APP
+    with _APP_LOCK:
+        if APP is None:
+            APP = PurgeApp(page, demo=demo)
+        else:
+            APP.attach(page)
+    page.on_resize = lambda e: APP.page is page and APP.paint(force=False)
+
+
+def gate(page: ft.Page, password: str, demo: bool) -> None:
+    """Binday deletes for good, so the page asks for BINDAY_PASSWORD before anything else."""
+    if not password:
+        notice(page, ft.Icons.LOCK_OUTLINE_ROUNDED, "Set a password to open Binday",
+               "Binday deletes data for good, so it won't open without one. Set BINDAY_PASSWORD for the Binday container "
+               "and restart it.")
+        return
+    pw = field("Password", password=True)
+    pw.autofocus = True
+    wrong = ft.Semantics(content=ft.Row([ft.Icon(ft.Icons.CANCEL_OUTLINED, size=18, color=INK),
+                                 T("Wrong password. Try again.", 13, ft.FontWeight.W_600, INK)], spacing=6),
+                         live_region=True, visible=False)
+
+    def unlock(e=None):
+        if hmac.compare_digest(pw.value.encode(), password.encode()):
+            open_app(page, demo)
+            return
+        time.sleep(1)  # slows guessing
+        pw.value, wrong.visible = "", True
+        page.update()
+        pw.focus()
+
+    pw.on_submit = unlock
+    notice(page, ft.Icons.LOCK_OUTLINE_ROUNDED, "Binday", "Enter the password to continue.", body=[ft.Column([pw, wrong], spacing=10, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+           action=btn("Unlock", ft.Icons.ARROW_FORWARD_ROUNDED, unlock))
+
+
 def main(page: ft.Page, demo: bool = False):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
-                        handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8")], force=True)
     page.title = "Binday"
-    icon = Path(__file__).parent / "assets" / "icon.ico"
-    if icon.exists():  # the built app has its own icon; this covers running from source
-        page.window.icon = str(icon)
     page.fonts = {"Public Sans": FONT_FILE}
     page.theme_mode = ft.ThemeMode.SYSTEM
     page.theme = ft.Theme(color_scheme=ft.ColorScheme(**LIGHT), font_family="Public Sans", use_material3=True)
     page.dark_theme = ft.Theme(color_scheme=ft.ColorScheme(**DARK), font_family="Public Sans", use_material3=True)
     page.bgcolor = GROUND
     page.padding = 0
-    page.window.width, page.window.height = 1280, 800
-    page.window.min_width, page.window.min_height = 1000, 680
     theme = _arg("--theme")
     if theme in ("light", "dark"):
         page.theme_mode = ft.ThemeMode.LIGHT if theme == "light" else ft.ThemeMode.DARK
-    app = PurgeApp(page, demo=demo)
-    page.on_close = lambda e: app.sess and app.sess.close()
-    page.on_resize = lambda e: app.paint(force=False)
-    if demo and _arg("--demo-screen"):
-        page.run_thread(_autoplay, app, _arg("--demo-screen"))
+    if demo:
+        open_app(page, demo)
+        if _arg("--demo-screen"):
+            page.run_thread(_autoplay, APP, _arg("--demo-screen"))
+    else:
+        gate(page, os.environ.get("BINDAY_PASSWORD", ""), demo)
+
+
+# The browser may load and connect to this server only. Flet's web client also asks a public CDN for an
+# animation runtime (Rive) that Binday never uses; this policy blocks that request, so the page stays offline.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; "
+                               "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
+                               "connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; "
+                               "form-action 'none'",
+    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+}
+
+
+def serve(target, host: str, port: int) -> None:
+    """Flet's web app, served by uvicorn with SECURITY_HEADERS on every response."""
+    import uvicorn
+    import flet_web.fastapi as flet_fastapi
+
+    web = flet_fastapi.app(target, assets_dir=str(Path(__file__).parent / "assets"), no_cdn=True, app_name="Binday")
+
+    @web.middleware("http")
+    async def headers(request, call_next):
+        response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        return response
+
+    uvicorn.run(web, host=host, port=port, log_level="warning")
 
 
 def _arg(name):
@@ -1363,8 +1324,8 @@ def _arg(name):
 
 def _autoplay(app, screen):
     """Demo only: walk to a screen with synthetic data, for README screenshots (`--demo --demo-screen=review`)."""
-    app.f_ssh.value = "root@chat.example.org"
-    app._connect_worker(app._form())
+    while app.connecting:
+        time.sleep(0.05)
     if screen == "connect":
         return
     app.step = 1
@@ -1387,10 +1348,11 @@ if __name__ == "__main__":
     if demo:
         import demo as _demo  # patches app.Session & friends with a synthetic server
         _demo.install(fast=bool(_arg("--demo-screen")))
-    target = lambda page: main(page, demo)  # noqa: E731
-    if "--web" in sys.argv:
-        os.environ["FLET_FORCE_WEB_SERVER"] = "true"  # serve only; don't pop open a browser
-        print("Serving on http://127.0.0.1:8550", flush=True)
-        ft.run(target, view=ft.AppView.WEB_BROWSER, port=8550)
-    else:
-        ft.run(target)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    # the log is Binday's own record: what it deleted, kept and failed; the web server only adds warnings
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s [%(levelname)s] %(message)s",
+                        handlers=[logging.FileHandler(LOG_FILE, encoding="utf-8"), logging.StreamHandler(sys.stdout)], force=True)
+    core.logger.setLevel(logging.INFO)
+    host, port = os.environ.get("BINDAY_HOST") or "127.0.0.1", int(os.environ.get("BINDAY_PORT") or 8550)
+    print(f"Binday on http://{host}:{port}", flush=True)
+    serve(lambda page: main(page, demo), host, port)

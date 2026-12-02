@@ -1,14 +1,14 @@
 # Local test server (WSL + Docker)
 
-A real Mattermost Team Edition 12.1 server to test the purge tool against, without touching anything real. Everything runs in Docker inside WSL; nothing needs sudo.
+A real Mattermost Team Edition 12.1 server, with Binday's own image running next to it the way `compose.binday.yml` sets it up, to test against, without touching anything real. Everything runs in Docker inside WSL; nothing needs sudo.
 
 | Service | Where | Notes |
 |---|---|---|
 | Mattermost | http://127.0.0.1:8065 | container named `mattermost`, mmctl in local mode, channel deletion on |
-| SSH "server" | `root@127.0.0.1:2222` | key auth only (`testenv/.keys/id_ed25519`); shares Mattermost's data at `/opt/mattermost/data` and the Docker socket |
-| PostgreSQL | not published | reach it through SSH as host `postgres`, port 5432, db/user `mattermost`/`mmuser`; password in `testenv/.env` |
+| Binday | http://localhost:8551 | built from the repo by `setup.sh`; password is `BINDAY_PASSWORD` in `testenv/.env`. Shares Mattermost's data at `/mattermost/data` and its local-mode socket in `/var/tmp`, runs as `2000:2000` |
+| PostgreSQL | not published | Binday reaches it on the compose network as host `postgres`; password in `testenv/.env` |
 
-Test secrets (`.env`, `.keys/`, `.seed.json` with the seeded users' passwords) are generated on first run and gitignored.
+Test secrets (`.env`, `.seed.json` with the seeded users' passwords) are generated on first run and gitignored.
 
 ## Use it
 
@@ -24,7 +24,7 @@ wsl -e sh testenv/setup.sh --reset
 .venv/Scripts/python testenv/verify.py --pre
 ```
 
-Then purge with the app (`python gui.py`) or the CLI, and check:
+Then purge with the web app at http://localhost:8551 or the CLI, and check:
 
 ```bash
 .venv/Scripts/python testenv/verify.py --post
@@ -32,12 +32,12 @@ Then purge with the app (`python gui.py`) or the CLI, and check:
 
 Add `--kept payroll-2023` to `--post` if you unticked that channel in Review.
 
-App settings: SSH login `root@127.0.0.1:2222`, SSH key file `<repo>\testenv\.keys\id_ed25519`, data directory `/opt/mattermost/data`, database host `postgres` through SSH, user `mmuser`, password from `testenv/.env`.
+After changing Binday's code, rebuild its container: `wsl -e sh -c "cd testenv && docker compose up -d --build binday"`.
 
-CLI (Git Bash needs `MSYS_NO_PATHCONV=1`, or it rewrites `/opt/...` into a Windows path):
+CLI, inside the container (no connection options: it reads the same environment as the web app):
 
 ```bash
-cd testenv && MSYS_NO_PATHCONV=1 ../.venv/Scripts/python ../app.py --ssh root@127.0.0.1:2222 --ssh-key .keys/id_ed25519 --db-via-ssh --pg-dsn "host=postgres port=5432 dbname=mattermost user=mmuser password=$(grep POSTGRES_PASSWORD .env | cut -d= -f2)" --remote-data-dir /opt/mattermost/data --purge-archived-channels --purge-deactivated-users --purge-db-orphans --purge-deleted-posts --purge-abandoned-uploads --purge-untracked-files --purge-deleted-emoji --tidy-edit-history --tidy-jobs --tidy-link-previews
+wsl -e docker exec mm-purge-test-binday-1 python /app/app.py --purge-archived-channels --purge-deactivated-users --purge-db-orphans --purge-deleted-posts --purge-abandoned-uploads --purge-untracked-files --purge-deleted-emoji --tidy-edit-history --tidy-jobs --tidy-link-previews
 ```
 
 Add `--execute` (and `--vacuum`) to delete; `verify.py --post` then expects every bin collected.

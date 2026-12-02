@@ -7,24 +7,22 @@
 
 <p align="center">
   <a href="https://github.com/zaryabmustafa/binday/releases/latest"><img src="https://img.shields.io/github/v/release/zaryabmustafa/binday?style=flat&labelColor=1E325C&color=1C58D9&label=release" alt="Latest release"></a>
-  <a href="https://github.com/zaryabmustafa/binday/releases"><img src="https://img.shields.io/github/downloads/zaryabmustafa/binday/total?style=flat&labelColor=1E325C&color=1C58D9&label=downloads" alt="Downloads"></a>
-  <a href="https://github.com/zaryabmustafa/binday/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/zaryabmustafa/binday/build.yml?style=flat&labelColor=1E325C&label=build&logo=githubactions&logoColor=white" alt="Build status"></a>
+  <a href="https://github.com/zaryabmustafa/binday/actions/workflows/image.yml"><img src="https://img.shields.io/github/actions/workflow/status/zaryabmustafa/binday/image.yml?style=flat&labelColor=1E325C&label=image&logo=docker&logoColor=white" alt="Image build status"></a>
   <br>
-  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-desktop%20app-1C58D9?style=flat&labelColor=1E325C" alt="Desktop app for Windows, macOS and Linux">
+  <img src="https://img.shields.io/badge/Docker-web%20app-1C58D9?style=flat&labelColor=1E325C" alt="A web app that runs in Docker">
   <img src="https://img.shields.io/badge/Mattermost-Team%20Edition%20%2B%20Enterprise-1C58D9?style=flat&labelColor=1E325C" alt="Works with Mattermost Team Edition and Enterprise">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/zaryabmustafa/binday?style=flat&labelColor=1E325C&color=1C58D9" alt="MIT license"></a>
 </p>
 
 <p align="center">
-  <b><a href="https://github.com/zaryabmustafa/binday/releases/latest">Download</a></b> ·
-  <a href="#get-started">Get started</a> ·
+  <b><a href="#get-started">Get started</a></b> ·
   <a href="docs/how-it-works.md">How it works</a> ·
   <a href="#is-it-safe">Safety</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="docs/cli.md">Command line</a>
 </p>
 
-**Binday** is a free, open-source desktop app that frees disk space on a **self-hosted Mattermost** server. It finds the data Mattermost leaves behind and deletes only what you choose:
+**Binday** is a free, open-source web app that frees disk space on a **self-hosted Mattermost** server. It runs as a container next to Mattermost. It finds the data Mattermost leaves behind and deletes only what you choose:
 - **Archived channels** and every file posted in them.
 - **Direct messages with deactivated users.**
 - **Orphaned files** whose message no longer exists.
@@ -41,13 +39,13 @@ Mattermost's data retention is an Enterprise feature, so on **Team Edition** thi
 
 ## Is Binday for you?
 
-**Yes, if** you run Mattermost yourself in Docker, you can reach the server over SSH, and its disk keeps filling up with old channels, departed users' conversations and stray uploads.
+**Yes, if** you run Mattermost yourself in Docker, you can add a container next to it, and its disk keeps filling up with old channels, departed users' conversations and stray uploads.
 
 **Probably not, if** you're on Mattermost Cloud, or on Enterprise with a data retention policy that already removes what you want gone.
 
 ## How a cleanup works
 
-1. **Connect.** Enter your server's SSH login and database. Binday checks SSH, PostgreSQL, `mmctl` and the data directory. Nothing is deleted or changed in Mattermost (with a URL and token, `mmctl` saves its login inside the container).
+1. **Connect.** Binday checks the data directory, PostgreSQL and `mmctl` as soon as you open it. Nothing is deleted or changed in Mattermost.
 2. **Scan.** A dry run looks in ten bins (archived channels, deactivated users' DMs, deleted messages, orphaned files, abandoned uploads, untracked files, deleted emoji images, and three database tidies) and measures everything on disk.
 3. **Review.** See the space to reclaim split by bin, largest first. Untick anything you want to keep.
 4. **Collect.** Type `DELETE` to confirm. Binday removes the items in order and shows what was collected, skipped and why.
@@ -64,35 +62,50 @@ Mattermost's data retention is an Enterprise feature, so on **Team Edition** thi
 
 ### You need
 
-- A Mattermost server running in **Docker** (any edition), with **PostgreSQL**.
-- **SSH access** to that server (password, key file or SSH agent).
-- To delete archived channels: `ServiceSettings.EnableAPIChannelDeletion = true`, unless `mmctl` local mode works in the container.
-- To empty DMs and delete deleted messages: Mattermost **10.2 or later** (older `mmctl` can't delete posts permanently), and `ServiceSettings.EnableAPIPostDeletion = true` unless `mmctl` local mode works in the container. Binday uses local mode whenever it works. **Connect** tells you what's missing.
+- A Mattermost server running in **Docker** (any edition, x86-64), with **PostgreSQL**. The steps below use the [official Mattermost Docker setup](https://github.com/mattermost/docker); any other compose file works the same way.
 - A recent database and data directory **backup**. Deletions are permanent.
 
 ### Install
 
-Download for your system from the [latest release](https://github.com/zaryabmustafa/binday/releases/latest). Python and everything else is included.
+1. Download [`compose.binday.yml`](compose.binday.yml) next to Mattermost's `docker-compose.yml`, and add a password for Binday to the same folder's `.env`:
 
-| System | File | How to open |
-|---|---|---|
-| Windows (installer) | `Binday-setup.exe` | Run it and follow the steps. Installs for you only (no admin needed) or for all users, adds a Start-menu shortcut and an uninstaller. Uninstalling keeps your saved profiles. |
-| Windows | `Binday-windows-x64.zip` | Unzip anywhere and run `binday.exe`. |
-| Windows (portable) | `Binday-portable.exe` | One file, nothing to unzip or install: just run it. The first launch unpacks the UI into `~/.flet` and takes a few seconds longer. |
-| macOS (Apple silicon) | `Binday-macos.zip` | Unzip and drag **Binday** to Applications. Intel Macs can run it from source for now. |
-| Linux | `Binday-linux-x64.tar.gz` | Extract and run `binday`. Needs GTK 3 and `libsecret` (on most desktops already). |
+   ```sh
+   echo "BINDAY_PASSWORD=$(openssl rand -base64 18)" >> .env
+   ```
 
-**Binday isn't code-signed yet**, so the first launch needs one extra click:
-- **Windows:** SmartScreen shows "Windows protected your PC" for `Binday-setup.exe`, `Binday-portable.exe` and `binday.exe`. Choose **More info**, then **Run anyway**.
-- **macOS:** the first time, right-click the app and choose **Open**.
+2. Start Binday with the compose files you normally use, plus this one:
 
-### First run
+   ```sh
+   docker compose -f docker-compose.yml -f docker-compose.without-nginx.yml -f compose.binday.yml --profile binday up -d
+   ```
 
-1. Open Binday and fill in **Server** (SSH login, data directory, Docker container) and **Database**.
-2. Leave **Go through the SSH connection** on, so the database doesn't need to be reachable from your computer.
-3. Use **Test** on any section to check just that part (SSH and the data directory, the database, or the mmctl login), then **Connect** and **Save** the profile. Passwords go into your OS keychain, never into a file.
+   This also turns on Mattermost's `mmctl` local mode and shares its socket with Binday, so Mattermost restarts once. Local mode needs no login or API permissions.
 
-Want to look around first? Run it from source with `python gui.py --demo`. It uses made-up data and connects to nothing.
+3. Binday listens on `127.0.0.1:8550` on the server only. From your computer, open an SSH tunnel and browse to <http://localhost:8550>:
+
+   ```sh
+   ssh -L 8550:127.0.0.1:8550 you@your-server
+   ```
+
+4. Enter the password from `.env`. Binday checks its setup and tells you what's missing.
+
+When you're done, stop it: `docker compose ... --profile binday stop binday`. It can delete data, so don't leave it running.
+
+### Settings
+
+Binday reads its settings from environment variables; `compose.binday.yml` sets all of them.
+
+| Variable | What it is |
+|---|---|
+| `BINDAY_PASSWORD` | Required. Binday won't open without it. |
+| `BINDAY_DATABASE_URL` | Mattermost's database, as a `postgres://` URL or libpq DSN. |
+| `BINDAY_DATA_DIR` | Where Mattermost's data directory is mounted (default `/mattermost/data`). |
+| `MMCTL_LOCAL_SOCKET_PATH` | Mattermost's local-mode socket (default `/var/tmp/mattermost_local.socket`). |
+| `BINDAY_MM_URL`, `BINDAY_MM_TOKEN` | Only without local mode: Mattermost's URL and a system admin's access token. Then archived channels also need `ServiceSettings.EnableAPIChannelDeletion = true`, and DMs and deleted messages `ServiceSettings.EnableAPIPostDeletion = true`. |
+
+Binday runs as Mattermost's user (`2000:2000`), so it can delete Mattermost's files and use its socket. If your data directory belongs to another user, set `user:` to match.
+
+Want to look around first? Run it from source with `python gui.py --demo` and open <http://localhost:8550>. It uses made-up data and connects to nothing.
 
 ## Is it safe?
 
@@ -130,20 +143,23 @@ File records and uploads whose message no longer exists, for example after posts
 The data directory shrinks right away. The PostgreSQL database file only shrinks after `VACUUM FULL`, which Binday can run for you. It only rewrites the tables that run deleted from, and locks each while it runs, so use a maintenance window.
 
 **Does Binday need Docker?**
-Yes, today it runs `mmctl` inside your Mattermost container (named `mattermost` by default; you can change it). Installs without Docker aren't supported yet.
+Binday itself runs in Docker. Mattermost should too: Binday needs its data directory, its database and its local-mode socket mounted into the container, which a compose file makes easy. A Mattermost installed without Docker works if you mount the same three things yourself.
+
+**Why one browser tab at a time?**
+Binday keeps one cleanup per server. Opening it in a second tab moves it there, and the first tab offers to take it back, so two people can't delete at once. A scan or deletion keeps running on the server if you close the tab; open Binday again to follow it.
 
 **Is there a command line version?**
-Yes: `app.py` runs the same engine from a terminal, dry run by default. See [docs/cli.md](docs/cli.md).
+Yes: `docker compose ... run --rm binday python /app/app.py --help` runs the same engine from a terminal, dry run by default. See [docs/cli.md](docs/cli.md).
 
 **Does it send my data anywhere?**
-No. Binday talks only to your server. It has no telemetry and no update check.
+No. Binday talks only to your Mattermost and its database, and the page loads nothing from outside the container: its Content-Security-Policy makes the browser refuse anything else (Flet's web client asks a public CDN for an animation runtime Binday doesn't use; that request is blocked). It has no telemetry and no update check.
 
 ## Limitations
 
-- Mattermost must run in Docker, with PostgreSQL.
+- Mattermost must use PostgreSQL, and the image is x86-64 only (it ships Mattermost's own `mmctl`).
 - DM channels can't be deleted in Mattermost, so emptied conversations stay in the sidebar list.
 - Every bin except archived channels and DMs is reviewed as one all-or-nothing row, not item by item.
-- Builds aren't code-signed or notarised yet.
+- Binday's web page has its own password but no user accounts. Keep it on `127.0.0.1` behind an SSH tunnel, or put it behind your own HTTPS proxy.
 
 ## Contributing
 
@@ -151,7 +167,7 @@ Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md
 
 - [How it works](docs/how-it-works.md): what each bin removes, the safety rules, and where files live.
 - [Command line](docs/cli.md): every option.
-- [Building and contributing](docs/development.md): run from source, test, build, release.
+- [Building and contributing](docs/development.md): run from source, test, build the image, release.
 - [Test server](testenv/README.md): a real Mattermost in Docker, seeded with data to clean up.
 
 ## License

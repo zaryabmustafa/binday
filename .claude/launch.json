@@ -2,15 +2,9 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "purge-demo-web",
+      "name": "binday-demo",
       "runtimeExecutable": ".venv/Scripts/python.exe",
-      "runtimeArgs": ["gui.py", "--demo", "--web"],
-      "port": 8550
-    },
-    {
-      "name": "purge-web",
-      "runtimeExecutable": ".venv/Scripts/python.exe",
-      "runtimeArgs": ["gui.py", "--web"],
+      "runtimeArgs": ["gui.py", "--demo"],
       "port": 8550
     }
   ]

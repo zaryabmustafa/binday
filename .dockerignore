@@ -1,0 +1,9 @@
+# Only what the image needs (see Dockerfile)
+*
+!app.py
+!gui.py
+!demo.py
+!requirements.txt
+!assets/favicon.png
+!assets/brand/mark-256.png
+!assets/fonts/

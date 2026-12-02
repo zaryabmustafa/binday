@@ -1,0 +1,37 @@
+# Binday for Mattermost, added to the official Mattermost Docker setup (github.com/mattermost/docker).
+# Put this file next to its docker-compose.yml, add BINDAY_PASSWORD=... to its .env, then:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.without-nginx.yml -f compose.binday.yml --profile binday up -d
+#
+# (use the same -f files you normally use, plus this one). Open it through an SSH tunnel:
+#   ssh -L 8550:127.0.0.1:8550 you@your-server   then   http://localhost:8550
+# When you're done:   docker compose ... --profile binday stop binday
+services:
+  mattermost:
+    environment:
+      # mmctl local mode: a socket in /var/tmp, shared with Binday. No API permissions or login needed.
+      MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
+    volumes:
+      - mattermost-local-socket:/var/tmp
+
+  binday:
+    image: ghcr.io/zaryabmustafa/binday:${BINDAY_VERSION:-latest}
+    profiles: [binday]  # starts only when asked for: it can delete, so don't leave it running
+    restart: "no"
+    user: "2000:2000"   # the owner of Mattermost's files and socket
+    depends_on: [mattermost]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      BINDAY_PASSWORD: ${BINDAY_PASSWORD:?add BINDAY_PASSWORD to .env}
+      BINDAY_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      BINDAY_DATA_DIR: /mattermost/data
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ${MATTERMOST_DATA_PATH}:/mattermost/data:rw
+      - mattermost-local-socket:/var/tmp
+    ports:
+      - "127.0.0.1:8550:8550"  # this server only; reach it with an SSH tunnel or your own HTTPS proxy
+
+volumes:
+  mattermost-local-socket:

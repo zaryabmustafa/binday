@@ -84,7 +84,7 @@ def apply(sess, items, progress=lambda i, n, l: None, on_item=None):
         if it["label"] == "DM with t.nguyen":
             status, got = "skipped", 0
         elif it["kind"] == "orphan" and it["id"] == "fi17":
-            sess.error(f"Failed to remove /opt/mattermost/data/20231014/{it['label']}: Permission denied")
+            sess.error(f"Failed to remove /mattermost/data/20231014/{it['label']}: Permission denied")
             errs, status, got = sess.errors[-1:], "failed", 0
         else:
             status, got = "deleted", it["bytes"]
@@ -116,15 +116,19 @@ def install(fast: bool = False):
         _usage[0] -= res["bytes"]
         return res
 
-    app.test_server = lambda s: (time.sleep(0.6 * SPEED), [
-        (True, "SSH connected", f"{s.ssh} · key from agent"), (True, "Data directory found", "48.60 GB in use"),
-        (True, "Docker container running", s.container), (True, "mmctl works", "4 teams · Version: 12.1.0")])[1]
+    app.Settings.from_env = classmethod(lambda cls: cls(data_dir="/mattermost/data",
+                                                        pg="postgres://mmuser:demo@postgres:5432/mattermost"))
+    app.test_files = lambda s: (time.sleep(0.6 * SPEED), [
+        (True, "Data directory found", f"{s.data_dir} · 48.60 GB in use"),
+        (True, "Files can be deleted", "Binday runs as 2000:2000, like Mattermost")])[1]
     app.test_database = lambda s: (time.sleep(0.6 * SPEED), [
-        (True, "Database reachable", f"{s.pg.get('dbname')} · schema public · via SSH"),
+        (True, "Database reachable", f"{s.db_label()} · schema public"),
         (True, "Mattermost tables found", "214 users")])[1]
     app.test_mmctl = lambda s: (time.sleep(0.6 * SPEED), [
-        (True, "No login needed", "mmctl in the container already works"), (True, "mmctl works", "4 teams"),
-        (True, "Channel deletion is on", "EnableAPIChannelDeletion = true")])[1]
+        (True, "mmctl works", "local mode (socket) · 4 teams · Version: 12.1.0"),
+        (True, "Channel deletion is on", "local mode")])[1]
+    app._uid = lambda: "2000:2000"
+    app.site_name = lambda sess: "chat.example.org"
     app.Session = DemoSession
     app.mmctl_team_names = lambda sess: ["engineering", "design", "operations", "sales"]
     app.channel_deletion_enabled = lambda sess: True

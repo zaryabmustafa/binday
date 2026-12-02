@@ -1,9 +1,9 @@
-# Local test server for the purge tool. Start with testenv/setup.sh (run inside WSL).
-# - mattermost: Team Edition, named "mattermost" like a real install; mmctl runs in local mode.
-# - postgres:   not published to the host; the tool reaches it through the SSH tunnel as host "postgres".
-# - server:     stands in for the server's shell (SSH on localhost:2222, root, key auth only). It shares
-#               Mattermost's data volume at /opt/mattermost/data and the Docker socket, so the tool's
-#               `docker exec mattermost mmctl ...`, `du` and SFTP behave as on a real host.
+# Local test server for Binday. Start with testenv/setup.sh (run inside WSL).
+# - mattermost: Team Edition, mmctl local mode on; its socket is shared with Binday through /var/tmp.
+# - postgres:   not published to the host; Binday reaches it on the compose network as host "postgres".
+# - binday:     the real image, built from the repo, laid out like compose.binday.yml: Mattermost's data
+#               volume at /mattermost/data, running as Mattermost's user. seed.py and verify.py also use
+#               its shell to reach the data directory (the Mattermost image has none).
 name: mm-purge-test
 
 services:
@@ -35,18 +35,20 @@ services:
       MMCTL_LOCAL: "true"
       MM_LOGSETTINGS_ENABLEDIAGNOSTICS: "false"
     ports: ["127.0.0.1:8065:8065"]
-    volumes: [mmdata:/mattermost/data]
+    volumes: [mmdata:/mattermost/data, mmsocket:/var/tmp]
 
-  server:
+  binday:
     restart: unless-stopped
-    build: ./server
+    build: ..
+    user: "2000:2000"
     depends_on: [mattermost]
-    ports: ["127.0.0.1:2222:22"]
-    volumes:
-      - mmdata:/opt/mattermost/data
-      - /var/run/docker.sock:/var/run/docker.sock
-      - ./.keys/id_ed25519.pub:/root/.ssh/authorized_keys:ro
+    environment:
+      BINDAY_PASSWORD: ${BINDAY_PASSWORD:?run setup.sh first}
+      BINDAY_DATABASE_URL: postgres://mmuser:${POSTGRES_PASSWORD}@postgres:5432/mattermost?sslmode=disable
+    ports: ["127.0.0.1:8551:8550"]
+    volumes: [mmdata:/mattermost/data, mmsocket:/var/tmp]
 
 volumes:
   pgdata:
   mmdata:
+  mmsocket:

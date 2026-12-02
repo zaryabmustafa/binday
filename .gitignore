@@ -209,7 +209,6 @@ __marimo__/
 
 # local test environment secrets (testenv/setup.sh)
 testenv/.env
-testenv/.keys/
 testenv/.seed.json
 
 # flet build logs

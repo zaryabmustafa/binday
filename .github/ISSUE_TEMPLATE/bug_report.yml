@@ -30,13 +30,13 @@ body:
     id: log
     attributes:
       label: What do the Results screen or binday.log say?
-      description: The desktop app logs to ~/.binday/binday.log; the command line to ./binday.log.
+      description: Open log on the Results screen, or /binday/binday.log in the container (the command line: /binday/cli.log).
       render: text
   - type: input
     id: version
     attributes:
       label: Binday version
-      description: The release you downloaded, or the commit if you run it from source.
+      description: The image tag (ghcr.io/zaryabmustafa/binday:...), or the commit if you built it yourself.
       placeholder: v1.0.0
     validations:
       required: true
@@ -50,8 +50,8 @@ body:
   - type: input
     id: os
     attributes:
-      label: Your computer
-      placeholder: Windows 11 24H2 / macOS 15 / Ubuntu 24.04
+      label: Server and browser
+      placeholder: Ubuntu 24.04, Docker 28 / Firefox 140
     validations:
       required: true
   - type: textarea

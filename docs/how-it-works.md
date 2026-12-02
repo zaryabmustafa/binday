@@ -61,7 +61,7 @@ Every bin was checked against Mattermost 12.1's source and on a real test server
 
 | What | Where |
 |---|---|
-| Settings | The Binday container's environment variables (`compose.binday.yml`); see the [README](../README.md#settings) |
+| Settings | The Binday container's environment variables (`compose.binday.yml` or `compose.standalone.yml`); see the [README](../README.md#settings) |
 | Log of every run | `/binday/binday.log` in the container (web app), `/binday/cli.log` (command line). **Open log** on the Results screen shows the last 400 lines. Mount a volume at `/binday` to keep them |
 
 Binday talks only to your Mattermost and its database. The page loads nothing from outside the container: no CDN, no telemetry, no update check. Every response carries a Content-Security-Policy that lets the browser load and connect to Binday only, and forbids framing.

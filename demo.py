@@ -41,9 +41,9 @@ def _items():
     for i, (p, mb) in enumerate(zip(people, sizes)):
         out.append({"kind": "dm", "id": f"dm{i}", "user_id": f"u{i}", "label": f"DM with {p}", "group": "Direct messages",
                     "paths": [f"d{i}/{k}" for k in range(max(1, mb // 2))], "bytes": mb * MB, "missing": 0})
-    for i in range(312):
+    for i in range(208):
         out.append({"kind": "deleted", "id": f"p{i}", "label": "in Town Square", "group": "Deleted messages",
-                    "paths": [f"p{i}/a"] if i % 3 else [], "bytes": (rnd.randint(1, 9) * MB) if i % 3 else 0, "missing": 0})
+                    "paths": [f"p{i}/a"], "bytes": rnd.randint(1, 9) * MB, "missing": 0})
     for i in range(954):
         out.append({"kind": "orphan", "id": f"fi{i}", "label": f"{rnd.getrandbits(32):08x}.png", "group": "Orphaned files",
                     "paths": [f"o{i}/a", f"o{i}/t", f"o{i}/p"], "bytes": 2_100_000, "missing": 0})
@@ -56,9 +56,6 @@ def _items():
     for i, name in enumerate(("partyparrot", "old-logo", "shipit")):
         out.append({"kind": "emoji", "id": f"e{i}", "label": f":{name}:", "group": "Deleted emoji",
                     "paths": [f"emoji/e{i}/image_deleted"], "bytes": 180_000, "missing": 0})
-    for kind, rows, db in (("history", 18_420, 61 * MB), ("jobs", 9_310, 14 * MB), ("links", 52_800, 220 * MB)):
-        out.append({"kind": kind, "id": kind, "label": f"{rows:,} rows", "group": "Database", "paths": [],
-                    "bytes": 0, "db_bytes": db, "missing": 0, "rows": rows, "at": 0})
     return out
 
 
@@ -88,8 +85,6 @@ def apply(sess, items, progress=lambda i, n, l: None, on_item=None):
             errs, status, got = sess.errors[-1:], "failed", 0
         else:
             status, got = "deleted", it["bytes"]
-            if "rows" in it:
-                it["rows_deleted"] = it["rows"]
         freed += got
         deleted += status == "deleted"
         skipped += status == "skipped"
@@ -124,16 +119,8 @@ def install(fast: bool = False):
     app.test_database = lambda s: (time.sleep(0.6 * SPEED), [
         (True, "Database reachable", f"{s.db_label()} · schema public"),
         (True, "Mattermost tables found", "214 users")])[1]
-    app.test_mmctl = lambda s: (time.sleep(0.6 * SPEED), [
-        (True, "mmctl works", "local mode (socket) · 4 teams · Version: 12.1.0"),
-        (True, "Channel deletion is on", "local mode")])[1]
     app._uid = lambda: "2000:2000"
-    app.site_name = lambda sess: "chat.example.org"
     app.Session = DemoSession
-    app.mmctl_team_names = lambda sess: ["engineering", "design", "operations", "sales"]
-    app.channel_deletion_enabled = lambda sess: True
     app.storage_usage = storage_usage
     app.scan = scan
     app.apply = apply_and_shrink
-    app.vacuum = lambda sess, tables=(): time.sleep(1.5 * SPEED)
-    app.post_deletion_problem = lambda sess: None

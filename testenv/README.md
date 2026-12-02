@@ -4,8 +4,8 @@ A real Mattermost Team Edition 12.1 server, with Binday's own image running next
 
 | Service | Where | Notes |
 |---|---|---|
-| Mattermost | http://127.0.0.1:8065 | container named `mattermost`, mmctl in local mode, channel deletion on |
-| Binday | http://localhost:8551 | built from the repo by `setup.sh`; password is `BINDAY_PASSWORD` in `testenv/.env`. Shares Mattermost's data at `/mattermost/data` and its local-mode socket in `/var/tmp`, runs as `2000:2000` |
+| Mattermost | http://127.0.0.1:8065 | container named `mattermost`, mmctl in local mode (seed.py uses it) |
+| Binday | http://localhost:8551 | built from the repo by `setup.sh`; password is `BINDAY_PASSWORD` in `testenv/.env`. Shares Mattermost's data at `/mattermost/data`, runs as `2000:2000` |
 | PostgreSQL | not published | Binday reaches it on the compose network as host `postgres`; password in `testenv/.env` |
 
 Test secrets (`.env`, `.seed.json` with the seeded users' passwords) are generated on first run and gitignored.
@@ -37,10 +37,10 @@ After changing Binday's code, rebuild its container: `wsl -e sh -c "cd testenv &
 CLI, inside the container (no connection options: it reads the same environment as the web app):
 
 ```bash
-wsl -e docker exec mm-purge-test-binday-1 python /app/app.py --purge-archived-channels --purge-deactivated-users --purge-db-orphans --purge-deleted-posts --purge-abandoned-uploads --purge-untracked-files --purge-deleted-emoji --tidy-edit-history --tidy-jobs --tidy-link-previews
+wsl -e docker exec mm-purge-test-binday-1 python /app/app.py --purge-archived-channels --purge-deactivated-users --purge-db-orphans --purge-deleted-posts --purge-abandoned-uploads --purge-untracked-files --purge-deleted-emoji
 ```
 
-Add `--execute` (and `--vacuum`) to delete; `verify.py --post` then expects every bin collected.
+Add `--execute` to delete; `verify.py --post` then expects every bin collected.
 
 ## What the seed creates
 

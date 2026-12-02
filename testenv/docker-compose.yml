@@ -1,5 +1,5 @@
 # Local test server for Binday. Start with testenv/setup.sh (run inside WSL).
-# - mattermost: Team Edition, mmctl local mode on; its socket is shared with Binday through /var/tmp.
+# - mattermost: Team Edition, mmctl local mode on (seed.py uses it to create test data).
 # - postgres:   not published to the host; Binday reaches it on the compose network as host "postgres".
 # - binday:     the real image, built from the repo, laid out like compose.binday.yml: Mattermost's data
 #               volume at /mattermost/data, running as Mattermost's user. seed.py and verify.py also use
@@ -31,11 +31,10 @@ services:
       MM_SQLSETTINGS_DATASOURCE: postgres://mmuser:${POSTGRES_PASSWORD}@postgres:5432/mattermost?sslmode=disable&connect_timeout=10
       MM_SERVICESETTINGS_SITEURL: http://localhost:8065
       MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
-      MM_SERVICESETTINGS_ENABLEAPICHANNELDELETION: "true"
       MMCTL_LOCAL: "true"
       MM_LOGSETTINGS_ENABLEDIAGNOSTICS: "false"
     ports: ["127.0.0.1:8065:8065"]
-    volumes: [mmdata:/mattermost/data, mmsocket:/var/tmp]
+    volumes: [mmdata:/mattermost/data]
 
   binday:
     restart: unless-stopped
@@ -46,9 +45,8 @@ services:
       BINDAY_PASSWORD: ${BINDAY_PASSWORD:?run setup.sh first}
       BINDAY_DATABASE_URL: postgres://mmuser:${POSTGRES_PASSWORD}@postgres:5432/mattermost?sslmode=disable
     ports: ["127.0.0.1:8551:8550"]
-    volumes: [mmdata:/mattermost/data, mmsocket:/var/tmp]
+    volumes: [mmdata:/mattermost/data]
 
 volumes:
   pgdata:
   mmdata:
-  mmsocket:

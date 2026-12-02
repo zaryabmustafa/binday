@@ -7,18 +7,11 @@
 #   ssh -L 8550:127.0.0.1:8550 you@your-server   then   http://localhost:8550
 # When you're done:   docker compose ... --profile binday stop binday
 services:
-  mattermost:
-    environment:
-      # mmctl local mode: a socket in /var/tmp, shared with Binday. No API permissions or login needed.
-      MM_SERVICESETTINGS_ENABLELOCALMODE: "true"
-    volumes:
-      - mattermost-local-socket:/var/tmp
-
   binday:
     image: ghcr.io/zaryabmustafa/binday:${BINDAY_VERSION:-latest}
     profiles: [binday]  # starts only when asked for: it can delete, so don't leave it running
     restart: "no"
-    user: "2000:2000"   # the owner of Mattermost's files and socket
+    user: "2000:2000"   # the owner of Mattermost's files
     depends_on: [mattermost]
     security_opt:
       - no-new-privileges:true
@@ -29,9 +22,5 @@ services:
       TZ: ${TZ:-UTC}
     volumes:
       - ${MATTERMOST_DATA_PATH}:/mattermost/data:rw
-      - mattermost-local-socket:/var/tmp
     ports:
       - "127.0.0.1:8550:8550"  # this server only; reach it with an SSH tunnel or your own HTTPS proxy
-
-volumes:
-  mattermost-local-socket:

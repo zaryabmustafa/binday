@@ -91,9 +91,47 @@ Mattermost's data retention is an Enterprise feature, so on **Team Edition** thi
 
 When you're done, stop it: `docker compose ... --profile binday stop binday`. It can delete data, so don't leave it running.
 
+### Other Docker setups
+
+If Mattermost isn't started from the official compose files (Unraid, Portainer, your own compose file or `docker run`), use [`compose.standalone.yml`](compose.standalone.yml), which runs Binday on its own.
+
+1. Give Mattermost's container local mode and a shared socket folder. Create the folder first, writable by Mattermost:
+
+   ```sh
+   mkdir -p /srv/binday/socket && chmod 1777 /srv/binday/socket
+   ```
+
+   Then, in Mattermost's container settings (on Unraid: Docker tab, edit the container), add the variable `MM_SERVICESETTINGS_ENABLELOCALMODE=true` and map the container path `/var/tmp` to that folder. Mattermost restarts once.
+
+2. Put `compose.standalone.yml` in a folder with this `.env` next to it:
+
+   ```sh
+   BINDAY_PASSWORD=choose-a-long-password
+   BINDAY_DATABASE_URL=postgres://mmuser:DBPASSWORD@postgres:5432/mattermost?sslmode=disable
+   MM_DATA_DIR=/path/to/mattermost/data
+   MM_SOCKET_DIR=/srv/binday/socket
+   MM_NETWORK=the-network-mattermost-is-on
+   ```
+
+   Copy the database URL from Mattermost's `MM_SQLSETTINGS_DATASOURCE`, and find its data folder and network with:
+
+   ```sh
+   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Mounts}}{{.Source}} -> {{.Destination}}{{println}}{{end}}{{range $k, $v := .NetworkSettings.Networks}}network {{$k}}{{end}}' mattermost
+   ```
+
+   If that network is Docker's default `bridge`, container names don't resolve on it: remove both `networks:` sections from the compose file and use the server's IP as the database host (Postgres must publish its port).
+
+3. Start it, then open it through an SSH tunnel as in the steps above:
+
+   ```sh
+   docker compose -f compose.standalone.yml up -d
+   ```
+
+   Stop it with `docker compose -f compose.standalone.yml stop` when you're done.
+
 ### Settings
 
-Binday reads its settings from environment variables; `compose.binday.yml` sets all of them.
+Binday reads its settings from environment variables; `compose.binday.yml` and `compose.standalone.yml` set all of them.
 
 | Variable | What it is |
 |---|---|
@@ -103,7 +141,7 @@ Binday reads its settings from environment variables; `compose.binday.yml` sets 
 | `MMCTL_LOCAL_SOCKET_PATH` | Mattermost's local-mode socket (default `/var/tmp/mattermost_local.socket`). |
 | `BINDAY_MM_URL`, `BINDAY_MM_TOKEN` | Only without local mode: Mattermost's URL and a system admin's access token. Then archived channels also need `ServiceSettings.EnableAPIChannelDeletion = true`, and DMs and deleted messages `ServiceSettings.EnableAPIPostDeletion = true`. |
 
-Binday runs as Mattermost's user (`2000:2000`), so it can delete Mattermost's files and use its socket. If your data directory belongs to another user, set `user:` to match.
+Binday runs as Mattermost's user (`2000:2000`), so it can delete Mattermost's files and use its socket. The data directory and socket must belong to that user, as they do with Mattermost's official image; Connect says so if they don't.
 
 Want to look around first? Run it from source with `python gui.py --demo` and open <http://localhost:8550>. It uses made-up data and connects to nothing.
 

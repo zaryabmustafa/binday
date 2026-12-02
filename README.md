@@ -200,6 +200,6 @@ Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The font is Public Sans (SIL Open Font License, [assets/fonts/OFL.txt](assets/fonts/OFL.txt)).
+MIT; see [LICENSE](LICENSE). The fonts are Public Sans and Noto Emoji (SIL Open Font License, [assets/fonts/OFL.txt](assets/fonts/OFL.txt) and [assets/fonts/NotoEmoji-OFL.txt](assets/fonts/NotoEmoji-OFL.txt)).
 
 Binday is an independent project, not made, endorsed or supported by Mattermost, Inc. Mattermost is a trademark of Mattermost, Inc., and is used here only to say what Binday works with.

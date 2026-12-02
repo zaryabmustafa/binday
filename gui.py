@@ -27,6 +27,7 @@ CONFIG_DIR = core.LOG_DIR
 LOG_FILE = CONFIG_DIR / "binday.log"
 LOG_SHOWN = LOG_FILE.as_posix().replace(Path.home().as_posix(), "~")  # never a home folder with a user name in it
 FONT_FILE = "fonts/PublicSans.ttf"  # bundled in assets/ (SIL OFL, see assets/fonts/OFL.txt)
+EMOJI_FILE = "fonts/NotoEmoji.ttf"  # emoji in channel names; the browser may not fetch Flutter's own (SIL OFL, NotoEmoji-OFL.txt)
 
 # ---------------------------------------------------------------- theme (DESIGN.md tokens)
 # Custom tokens ride on spare ColorScheme roles so light/dark switch with the OS automatically.
@@ -115,7 +116,7 @@ def spinner(size=16, color=None) -> ft.Container:
 
 
 def T(value, size=14, weight=None, color=None, **kw) -> ft.Text:
-    return ft.Text(str(value), size=size, weight=weight, color=color, **kw)
+    return ft.Text(str(value), size=size, weight=weight, color=color, font_family_fallback=["Noto Emoji"], **kw)
 
 
 def B(value, size=14, color=None) -> ft.Text:
@@ -1161,7 +1162,7 @@ def gate(page: ft.Page, password: str, demo: bool) -> None:
 
 def main(page: ft.Page, demo: bool = False):
     page.title = "Binday"
-    page.fonts = {"Public Sans": FONT_FILE}
+    page.fonts = {"Public Sans": FONT_FILE, "Noto Emoji": EMOJI_FILE}
     page.theme_mode = ft.ThemeMode.SYSTEM
     page.theme = ft.Theme(color_scheme=ft.ColorScheme(**LIGHT), font_family="Public Sans", use_material3=True)
     page.dark_theme = ft.Theme(color_scheme=ft.ColorScheme(**DARK), font_family="Public Sans", use_material3=True)

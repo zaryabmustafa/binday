@@ -28,7 +28,7 @@ class DemoSession:
 
 def _items():
     rnd = random.Random(7)
-    chans = [("release-2023-q2", "engineering", 418, 612), ("design-assets-old", "design", 203, 355),
+    chans = [("🚀 | release-2023-q2", "engineering", 418, 612), ("design-assets-old", "design", 203, 355),
              ("payroll-2023", "finance", 31, 214), ("incident-2022-11-db", "operations", 57, 98),
              ("vendor-onboarding", "sales", 22, 64), ("hackathon-2022", "engineering", 40, 41),
              ("q3-planning", "operations", 12, 18), ("intern-cohort-21", "people", 9, 11),

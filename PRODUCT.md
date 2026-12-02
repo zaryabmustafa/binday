@@ -8,11 +8,11 @@ web
 
 ## Stack
 
-Desktop app built with Flet 1.x (Python, Flutter-rendered Material 3), shipped for Windows, macOS and Linux via `flet build`. The CLI (`app.py`) and the desktop UI (`gui.py`) share one core. Design mockups are authored as HTML and must be buildable with Flet/Flutter Material 3 controls. (Platform is recorded as `web` because the schema has no desktop value; there is no browser deployment.)
+Web app built with Flet 1.x (Python, Flutter-rendered Material 3, served by Flet's web server with no CDN), shipped as one Docker image that runs next to Mattermost (`ghcr.io/zaryabmustafa/binday`, `compose.binday.yml`). The CLI (`app.py`) and the web UI (`gui.py`) share one core and run in the same container. Design mockups are authored as HTML and must be buildable with Flet/Flutter Material 3 controls.
 
 ## Users
 
-Administrators of self-hosted Mattermost Team Edition servers, who run cleanup occasionally (e.g. when the disk fills up) from their own workstation. They are comfortable with SSH, Docker and PostgreSQL but are about to do something irreversible on a production chat server, usually with no undo besides a backup.
+Administrators of self-hosted Mattermost Team Edition servers, who run cleanup occasionally (e.g. when the disk fills up), in a browser through an SSH tunnel to the server. They are comfortable with SSH, Docker and PostgreSQL but are about to do something irreversible on a production chat server, usually with no undo besides a backup.
 
 ## Product Purpose
 
@@ -24,17 +24,17 @@ Mattermost's built-in data retention is Enterprise-only, and Team Edition has no
 
 ## Operating Context
 
-- Runs on the admin's workstation; reaches the server over SSH (password or key/agent), runs `mmctl` inside the Mattermost Docker container, reads/writes PostgreSQL (directly or through an SSH tunnel), and deletes files over SFTP.
+- Runs as a container on the Mattermost server, as Mattermost's user (2000:2000): Mattermost's data directory mounted, PostgreSQL on the compose network, and `mmctl` (shipped in the image) over Mattermost's local-mode socket shared through a volume. Published on 127.0.0.1 only and gated by `BINDAY_PASSWORD`; started when needed (compose profile), not left running.
 - Flow: Connect → Scan (dry run) → Review → Confirm → Results.
-- Saved connection profiles live in `~/.binday/profiles.json`; passwords in the OS keychain.
-- Requires `ServiceSettings.EnableAPIChannelDeletion = true` on the server to delete archived channels. DMs are emptied by permanently deleting their posts (Mattermost can't delete DM channels).
+- Settings are the container's environment variables; Connect shows them read-only. One app state is shared by every browser tab: the newest tab drives it, and work continues on the server if the tab closes.
+- Local mode needs no API permissions; without it, archived channels need `ServiceSettings.EnableAPIChannelDeletion = true`. DMs are emptied by permanently deleting their posts (Mattermost can't delete DM channels).
 
 ## Capabilities and Constraints
 
 - Deletions are permanent. Default is always dry run; deletion requires reviewing the breakdown and typing DELETE to confirm.
 - Items that changed since the scan are skipped, not deleted.
 - `VACUUM FULL` locks the FileInfo table; maintenance windows only.
-- Errors never stop a run; they are collected and shown at the end and written to `~/.binday/binday.log`.
+- Errors never stop a run; they are collected and shown at the end and written to `/binday/binday.log` (shown by Open log).
 - Orphaned files may number in the thousands; the review shows them as one group.
 
 ## Brand Commitments

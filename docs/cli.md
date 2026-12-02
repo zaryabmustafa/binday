@@ -1,19 +1,13 @@
 # Command line
 
-`app.py` is the same engine as the desktop app, for scripts and servers without a screen. It does a **dry run by default**: nothing changes until you add `--execute`.
-
-```bash
-pip install paramiko psycopg2-binary
-```
+`app.py` is the same engine as the web app, for scripts and cron jobs. It runs inside the Binday container, so it reads the same settings (`BINDAY_DATABASE_URL`, `BINDAY_DATA_DIR`, the local-mode socket) and needs no options to connect. It does a **dry run by default**: nothing changes until you add `--execute`.
 
 ## Dry run
 
+With the compose files you use for Mattermost (see the [README](../README.md#install)):
+
 ```bash
-python app.py \
-  --ssh root@chat.example.org \
-  --pg-dsn "host=127.0.0.1 dbname=mattermost user=mmuser password=YOUR_DB_PASSWORD" --db-via-ssh \
-  --remote-data-dir /opt/mattermost/data \
-  --purge-archived-channels --purge-deactivated-users --purge-deleted-posts --purge-db-orphans
+docker compose -f docker-compose.yml -f compose.binday.yml run --rm binday python /app/app.py   --purge-archived-channels --purge-deactivated-users --purge-deleted-posts --purge-db-orphans
 ```
 
 It prints a report of every item it would remove, with file counts and sizes, and the space in use now.
@@ -25,23 +19,18 @@ Add `--execute` once the report looks right. Add `--vacuum` to shrink the databa
 `--purge-deactivated-users` and `--purge-deleted-posts` need `ServiceSettings.EnableAPIPostDeletion = true` unless `mmctl` runs in local mode; `--execute` stops before deleting anything if it's off.
 
 ```bash
-python app.py ... --purge-archived-channels --purge-deactivated-users --purge-db-orphans --vacuum --execute
+docker compose ... run --rm binday python /app/app.py --purge-archived-channels --purge-deactivated-users --purge-db-orphans --vacuum --execute
 ```
 
-The exit code is 1 if anything failed; details are in `binday.log` in the current folder.
+The exit code is 1 if anything failed; details are in `/binday/cli.log` inside the container (mount a volume at `/binday` to keep it).
 
 ## Options
 
 | Option | What it does |
 |---|---|
-| `--ssh user@host[:port]` | SSH login for the server. Required. The user defaults to `root`. |
-| `--ssh-password PW` | SSH password. Leave it out to use your SSH key or agent. |
-| `--ssh-key FILE` | A private key file, if it isn't in `~/.ssh` or your agent. |
-| `--pg-dsn DSN` | PostgreSQL connection string. Required. |
-| `--db-via-ssh` | Reach PostgreSQL through the SSH connection. The DSN's host and port are then as seen from the server, so the database doesn't need to be exposed. |
-| `--remote-data-dir PATH` | Mattermost's data directory on the server, e.g. `/opt/mattermost/data`. Required. |
-| `--mm-container NAME` | The Docker container running Mattermost (default `mattermost`). `mmctl` runs inside it. |
-| `--mm-server URL`, `--mm-token TOKEN` | Log `mmctl` in, if it isn't already logged in inside the container. |
+| `--pg-dsn DSN` | PostgreSQL connection string or `postgres://` URL. Default: `BINDAY_DATABASE_URL`. |
+| `--data-dir PATH` | Mattermost's data directory as mounted in the container. Default: `BINDAY_DATA_DIR`, else `/mattermost/data`. |
+| `--mm-server URL`, `--mm-token TOKEN` | Log `mmctl` in, only if local mode isn't available. Default: `BINDAY_MM_URL`, `BINDAY_MM_TOKEN`. |
 | `--purge-archived-channels` | Delete archived channels and their files. Needs `ServiceSettings.EnableAPIChannelDeletion = true` unless `mmctl` local mode works. |
 | `--purge-deactivated-users` | Empty DMs with deactivated users (not disabled bots): every message and file goes, from both sides; the empty conversation stays. |
 | `--purge-deleted-posts` | Permanently delete messages people deleted (Mattermost only hides them) and their files. |
@@ -58,4 +47,3 @@ The exit code is 1 if anything failed; details are in `binday.log` in the curren
 
 At least one `--purge-*`/`--tidy-*` option or `--vacuum` is required. If a required setting is off (see above), `--execute` stops before deleting anything at all.
 
-On Git Bash for Windows, prefix the command with `MSYS_NO_PATHCONV=1`, or it rewrites `/opt/...` into a Windows path.

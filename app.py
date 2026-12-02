@@ -3,7 +3,7 @@
 Binday for Mattermost: command line and shared core
 
 Core (used by both this CLI and gui.py):
-  Session  - SSH + SFTP + Postgres (optionally tunnelled over SSH) + mmctl in Docker.
+  Session  - Postgres, the data directory (a mounted volume) and mmctl, all from inside the Binday container.
   scan()   - dry run: returns a plan, a list of items with file paths and sizes.
   apply()  - deletes exactly the items in a plan, re-checking each one first.
 
@@ -28,19 +28,22 @@ import argparse
 import json
 import logging
 import posixpath
+import os
 import shlex
-import socket
+import subprocess
 import sys
-import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlparse
 from typing import Callable, Dict, List, Optional, Sequence, Set
 
-import paramiko
 import psycopg2
 import psycopg2.extensions
 
 logger = logging.getLogger("binday")
+LOG_DIR = Path(os.environ.get("BINDAY_HOME") or Path.home() / ".binday")  # logs (the image sets /binday)
 
 KINDS = ("channel", "dm", "deleted", "orphan", "upload", "untracked", "emoji", "history", "jobs", "links")
 KIND_LABELS = {"channel": "Archived channel", "dm": "Deactivated user DM", "deleted": "Deleted message",
@@ -79,77 +82,55 @@ def format_bytes(size: float) -> str:
     return f"{size:.2f} {labels[n]}"
 
 
-# --------------------------------------------------------------------------- SSH tunnel
-
-def start_tunnel(transport: paramiko.Transport, remote_host: str, remote_port: int) -> socket.socket:
-    """Forward a local ephemeral port to remote_host:remote_port as seen from the SSH server.
-    Returns the listening socket; close it to stop accepting. Port = sock.getsockname()[1]."""
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(8)
-
-    def pump(src, dst):
-        try:
-            while True:
-                data = src.recv(65536)
-                if not data:
-                    break
-                dst.sendall(data)
-        except (OSError, EOFError):
-            pass
-        finally:
-            for s in (src, dst):
-                try:
-                    s.close()
-                except Exception:
-                    pass
-
-    def accept_loop():
-        while True:
-            try:
-                sock, peer = srv.accept()
-            except OSError:
-                return  # listener closed
-            try:
-                chan = transport.open_channel("direct-tcpip", (remote_host, remote_port), peer)
-            except Exception as e:
-                logger.error(f"SSH tunnel to {remote_host}:{remote_port} failed: {e}")
-                sock.close()
-                continue
-            threading.Thread(target=pump, args=(sock, chan), daemon=True).start()
-            threading.Thread(target=pump, args=(chan, sock), daemon=True).start()
-
-    threading.Thread(target=accept_loop, daemon=True).start()
-    return srv
-
-
 # --------------------------------------------------------------------------- Session
 
 @dataclass
 class Settings:
-    ssh: str                      # user@host (user defaults to root)
-    remote_data_dir: str          # Mattermost data dir on the server
-    pg: Dict[str, str]            # psycopg2 connect kwargs: host, port, dbname, user, password
-    ssh_password: Optional[str] = None   # None/empty -> SSH key / agent
-    ssh_key: Optional[str] = None        # private key file; None -> ~/.ssh defaults and agent
-    db_via_ssh: bool = False      # tunnel Postgres through SSH; pg host/port are then as seen from the server
-    container: str = "mattermost"
-    mm_server: Optional[str] = None
+    data_dir: str = "/mattermost/data"   # Mattermost's data directory, mounted into this container
+    pg: str = ""                  # libpq DSN or postgres:// URL (the same one Mattermost uses works)
+    mm_server: Optional[str] = None  # only needed when mmctl's local mode isn't available
     mm_token: Optional[str] = None
     mm_profile: str = "local"
 
+    @classmethod
+    def from_env(cls) -> "Settings":
+        e = os.environ.get
+        return cls(data_dir=e("BINDAY_DATA_DIR") or "/mattermost/data", pg=e("BINDAY_DATABASE_URL") or "",
+                   mm_server=e("BINDAY_MM_URL") or None, mm_token=e("BINDAY_MM_TOKEN") or None)
+
+    def db_label(self) -> str:
+        """user@host:port/dbname, never the password."""
+        try:
+            d = psycopg2.extensions.parse_dsn(self.pg)
+        except Exception:
+            return "invalid BINDAY_DATABASE_URL"
+        return f"{d.get('user', '?')}@{d.get('host', 'localhost')}:{d.get('port', 5432)}/{d.get('dbname', '?')}"
+
+
+class LocalFS:
+    """The data directory as Binday sees it: a volume mounted into this container."""
+    stat = staticmethod(os.stat)
+    remove = staticmethod(os.remove)
+
+    @staticmethod
+    def listdir_attr(path):
+        out = []
+        for e in os.scandir(path):
+            st = e.stat(follow_symlinks=False)  # a symlink is neither a file nor a folder to the walk
+            out.append(SimpleNamespace(filename=e.name, st_mode=st.st_mode, st_mtime=st.st_mtime, st_size=st.st_size))
+        return out
+
 
 class Session:
-    def __init__(self, settings: Settings, parts=("ssh", "db", "mmctl")):
-        """Connect the given parts. A DB reached through SSH connects SSH too."""
+    def __init__(self, settings: Settings, parts=("db", "mmctl")):
+        """Connect the given parts. Files and mmctl are local to the container; only the database connects."""
         self.s = settings
         self.errors: List[str] = []
-        self.ssh = self.sftp = self.conn = self.cur = self._tunnel = None
+        self.fs = LocalFS
+        self.conn = self.cur = None
         self._local: Optional[bool] = None
         self._cols: Dict[str, List[str]] = {}
         try:
-            if "ssh" in parts or "mmctl" in parts or ("db" in parts and settings.db_via_ssh):
-                self._connect_ssh()
             if "db" in parts:
                 self._connect_db()
             if "mmctl" in parts and settings.mm_server and settings.mm_token:
@@ -158,29 +139,8 @@ class Session:
             self.close()
             raise
 
-    def _connect_ssh(self):
-        s = self.s
-        user, host = ("root", s.ssh)
-        if "@" in s.ssh:
-            user, host = s.ssh.split("@", 1)
-        port = 22
-        if ":" in host:
-            host, p = host.rsplit(":", 1)
-            port = int(p)
-        self.ssh = paramiko.SSHClient()
-        self.ssh.load_system_host_keys()  # a changed known key still raises BadHostKeyException
-        self.ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.ssh.connect(hostname=host, port=port, username=user, password=s.ssh_password or None,
-                         key_filename=s.ssh_key or None, timeout=15)
-        self.sftp = self.ssh.open_sftp()
-
     def _connect_db(self):
-        s = self.s
-        pg = {k: v for k, v in s.pg.items() if v not in (None, "")}
-        if s.db_via_ssh:
-            self._tunnel = start_tunnel(self.ssh.get_transport(), pg.get("host", "127.0.0.1"),
-                                        int(pg.get("port", 5432)))
-            pg["host"], pg["port"] = "127.0.0.1", self._tunnel.getsockname()[1]
+        pg = psycopg2.extensions.parse_dsn(self.s.pg)
         pg.setdefault("connect_timeout", 15)
         self.conn = psycopg2.connect(**pg)
         self.conn.autocommit = True  # needed for VACUUM; every DELETE commits immediately
@@ -199,24 +159,24 @@ class Session:
         logger.error(msg)
 
     def run(self, cmd: Sequence[str], allow_fail: bool = False) -> str:
-        full = shlex.join(cmd)
-        _, stdout, stderr = self.ssh.exec_command(full)
-        # read before waiting: a command whose output outgrows the SSH window would otherwise block forever
-        out, err = stdout.read().decode(errors="replace").strip(), stderr.read().decode(errors="replace").strip()
-        status = stdout.channel.recv_exit_status()
-        if status != 0 and not allow_fail:
-            raise RuntimeError(f"Remote command failed ({status}): {full}\nSTDERR: {err}")
-        return out
+        try:
+            p = subprocess.run(list(cmd), capture_output=True, text=True, errors="replace")
+        except FileNotFoundError:
+            if allow_fail:
+                return ""
+            raise RuntimeError(f"Command not found: {cmd[0]}")
+        if p.returncode != 0 and not allow_fail:
+            raise RuntimeError(f"Command failed ({p.returncode}): {shlex.join(cmd)}\nSTDERR: {p.stderr.strip()}")
+        return p.stdout.strip()
 
     @property
     def local(self) -> bool:
-        """Whether mmctl's local mode works in the container (the server's EnableLocalMode and its socket).
+        """Whether mmctl's local mode works (Mattermost's EnableLocalMode, its socket shared into this container).
         Tried once with a real call, then every mmctl command uses it: local mode needs no login and
         skips the API's EnableAPIChannelDeletion/EnableAPIPostDeletion checks."""
         if self._local is None:
             try:
-                self.run(["docker", "exec", "-i", self.s.container, "mmctl", "--local",
-                          "config", "get", "ServiceSettings.EnableLocalMode", "--json"])
+                self.run(["mmctl", "--local", "config", "get", "ServiceSettings.EnableLocalMode", "--json"])
                 self._local = True
             except Exception:
                 self._local = False
@@ -224,7 +184,7 @@ class Session:
 
     def mmctl(self, *args: str, allow_fail: bool = False) -> str:
         local = ["--local"] if args[:2] != ("auth", "login") and self.local else []
-        return self.run(["docker", "exec", "-i", self.s.container, "mmctl", *local, *args], allow_fail=allow_fail)
+        return self.run(["mmctl", *local, *args], allow_fail=allow_fail)
 
     def q(self, table: str) -> str:
         """Quoted schema.table for a logical table name (fileinfo/posts/channels/users)."""
@@ -243,7 +203,7 @@ class Session:
         raise RuntimeError(f"Column {name} not found in {real}")
 
     def close(self):
-        for obj in (self.cur, self.conn, self._tunnel, self.sftp, self.ssh):
+        for obj in (self.cur, self.conn):
             try:
                 if obj is not None:
                     obj.close()
@@ -281,51 +241,46 @@ def _short(e: Exception) -> str:
     return lines[0]
 
 
-def test_server(s: Settings) -> List[tuple]:
-    """SSH login, data directory, Docker container and mmctl inside it."""
-    try:
-        sess = Session(s, parts=("ssh",))
-    except Exception as e:
-        return [(False, "SSH failed", _short(e))]
-    rows = [(True, "SSH connected", f"{s.ssh} · {'password' if s.ssh_password else 'key file' if s.ssh_key else 'key from agent'}")]
-    try:
-        found = sess.run(["sh", "-c", f"test -d {shlex.quote(s.remote_data_dir)} && echo yes"], allow_fail=True) == "yes"
-        rows.append((True, "Data directory found", f"{format_bytes(storage_usage(sess))} in use") if found else
-                    (False, "Data directory not found", s.remote_data_dir))
-        running = sess.run(["docker", "inspect", "-f", "{{.State.Running}}", s.container], allow_fail=True)
-        if running != "true":
-            rows.append((False, f"Container “{s.container}” isn't running",
-                         "Check the name with `docker ps` on the server" if not running else running))
-        else:
-            rows.append((True, "Docker container running", s.container))
-            version = sess.mmctl("version", allow_fail=True)
-            vline = next((l.strip() for l in version.splitlines() if "Version" in l), version.splitlines()[0] if version else "")
-            if not version:
-                rows.append((False, "mmctl not found", f"No mmctl inside “{s.container}”"))
-            else:
-                try:  # installed isn't enough: it must be able to talk to Mattermost (local mode or a saved login)
-                    rows.append((True, "mmctl works", f"{len(mmctl_team_names(sess))} teams · {' '.join(vline.split())[:60]}"))
-                except Exception:
-                    rows.append((None, "mmctl installed but not logged in",
-                                 "Fill in mmctl login and test it, or turn on local mode in the container"))
-    except Exception as e:
-        rows.append((False, "Server check failed", _short(e)))
-    finally:
-        sess.close()
+def check_data_dir(s: Settings) -> List[tuple]:
+    """The data directory is mounted, and Binday may delete in it (same owner as Mattermost's files)."""
+    d = s.data_dir
+    if not os.path.isdir(d):
+        return [(False, "Data directory not found", f"Nothing mounted at {d}. Mount Mattermost's data volume there, "
+                                                    "or set BINDAY_DATA_DIR")]
+    sess = Session(s, parts=())
+    rows = [(True, "Data directory found", f"{d} · {format_bytes(storage_usage(sess))} in use")]
+    if os.access(d, os.W_OK):
+        rows.append((True, "Files can be deleted", f"Binday runs as {_uid()}, like Mattermost"))
+    else:
+        st = os.stat(d)
+        rows.append((False, "Files can't be deleted", f"Binday runs as {_uid()} but the files belong to "
+                                                      f"{st.st_uid}:{st.st_gid}. Set user: \"{st.st_uid}:{st.st_gid}\" for Binday"))
     return rows
 
 
+def _uid() -> str:
+    return f"{os.getuid()}:{os.getgid()}" if hasattr(os, "getuid") else "this user"
+
+
+def test_files(s: Settings) -> List[tuple]:
+    try:
+        return check_data_dir(s)
+    except Exception as e:
+        return [(False, "Data directory check failed", _short(e))]
+
+
 def test_database(s: Settings) -> List[tuple]:
-    """PostgreSQL connection (through SSH when set) and that it holds Mattermost's tables."""
+    """PostgreSQL connection and that it holds Mattermost's tables."""
+    if not s.pg:
+        return [(False, "No database configured", "Set BINDAY_DATABASE_URL, e.g. Mattermost's own MM_SQLSETTINGS_DATASOURCE")]
     try:
         sess = Session(s, parts=("db",))
     except Exception as e:
-        where = " through SSH" if s.db_via_ssh else ""
-        return [(False, f"Couldn't reach the database{where}", _short(e))]
+        return [(False, "Couldn't reach the database", _short(e))]
     try:
         sess.cur.execute(f"SELECT count(*) FROM {sess.q('users')}")
         users = sess.cur.fetchone()[0]
-        return [(True, "Database reachable", f"{s.pg.get('dbname')} · schema {sess.schema}" + (" · via SSH" if s.db_via_ssh else "")),
+        return [(True, "Database reachable", f"{s.db_label()} · schema {sess.schema}"),
                 (True, "Mattermost tables found", f"{users:,} users")]
     except Exception as e:
         return [(False, "Database check failed", _short(e))]
@@ -334,35 +289,34 @@ def test_database(s: Settings) -> List[tuple]:
 
 
 def test_mmctl(s: Settings) -> List[tuple]:
-    """Log mmctl in with the URL and token (if given), then make a real call."""
+    """mmctl is there, reaches Mattermost (local socket or a login), and may delete."""
+    sess = Session(s, parts=())
     try:
-        sess = Session(s, parts=("ssh",))
+        version = sess.run(["mmctl", "version"])
     except Exception as e:
-        return [(False, "SSH failed", _short(e))]
+        return [(False, "mmctl not found" if "not found" in str(e) else "mmctl doesn't run", _short(e))]
+    vline = next((l.strip() for l in version.splitlines() if "Version" in l), version.splitlines()[0] if version else "")
     rows = []
-    try:
-        if s.mm_server and s.mm_token:
-            try:
-                sess.login_mmctl()
-                rows.append((True, "mmctl logged in", s.mm_server))
-            except Exception as e:
-                return [(False, "mmctl login failed", _short(e))]
+    if s.mm_server and s.mm_token:
         try:
-            teams = mmctl_team_names(sess)
+            sess.login_mmctl()
+            rows.append((True, "mmctl logged in", s.mm_server))
         except Exception as e:
-            hint = "Enter the server URL and an access token" if not (s.mm_server and s.mm_token) else _short(e)
-            return rows + [(False, "mmctl can't talk to Mattermost", hint)]
-        if not rows:
-            rows.append((True, "No login needed", "mmctl in the container already works"))
-        rows.append((True, "mmctl works", f"{len(teams)} teams"))
-        enabled = channel_deletion_enabled(sess)
-        rows.append((True, "Channel deletion is on", "EnableAPIChannelDeletion = true") if enabled else
-                    (None, "Channel deletion is off", "Archived channels can be scanned but not deleted"))
-        problem = post_deletion_problem(sess)
-        if problem:
-            rows.append((None, POST_DELETION_TITLE, problem))
-    finally:
-        sess.close()
+            return [(False, "mmctl login failed", _short(e))]
+    try:
+        teams = mmctl_team_names(sess)
+    except Exception as e:
+        return rows + [(False, "mmctl can't reach Mattermost",
+                        "Share Mattermost's local-mode socket with Binday, or set BINDAY_MM_URL and BINDAY_MM_TOKEN"
+                        if not (s.mm_server and s.mm_token) else _short(e))]
+    how = "local mode (socket)" if sess.local else "logged in"
+    rows.append((True, "mmctl works", f"{how} · {len(teams)} teams · {' '.join(vline.split())[:40]}"))
+    enabled = channel_deletion_enabled(sess)
+    rows.append((True, "Channel deletion is on", "local mode" if sess.local else "EnableAPIChannelDeletion = true") if enabled else
+                (None, "Channel deletion is off", "Archived channels can be scanned but not deleted"))
+    problem = post_deletion_problem(sess)
+    if problem:
+        rows.append((None, POST_DELETION_TITLE, problem))
     return rows
 
 
@@ -381,7 +335,7 @@ def post_deletion_problem(sess: Session) -> Optional[str]:
     """Why deleted messages and DMs can't be purged, or None if they can. `mmctl post delete --permanent`
     only exists from Mattermost 10.2; through the API it also needs EnableAPIPostDeletion (local mode skips that)."""
     if "--permanent" not in sess.mmctl("post", "delete", "--help", allow_fail=True):
-        return "This server's mmctl can't delete posts permanently (Mattermost 10.2 or later is needed)"
+        return "This mmctl can't delete posts permanently (mmctl 10.2 or later is needed)"
     if sess.local or config_enabled(sess, "ServiceSettings.EnableAPIPostDeletion"):
         return None
     return "Deleted messages and DMs need ServiceSettings.EnableAPIPostDeletion = true (or mmctl local mode)"
@@ -405,6 +359,14 @@ def config_enabled(sess: Session, key: str) -> Optional[bool]:
     return None
 
 
+def site_name(sess: Session) -> str:
+    """Host of Mattermost's SiteURL, to name the server on screen; "Mattermost" when it isn't set."""
+    try:
+        return urlparse(json.loads(sess.mmctl("config", "get", "ServiceSettings.SiteURL", "--json"))).hostname or "Mattermost"
+    except Exception:
+        return "Mattermost"
+
+
 def mmctl_team_names(sess: Session) -> List[str]:
     return [t["name"] for t in (json.loads(sess.mmctl("team", "list", "--json") or "[]") or []) if t.get("name")]
 
@@ -422,7 +384,7 @@ def mmctl_archived_channels(sess: Session, team: str) -> List[Dict]:
 
 def storage_usage(sess: Session) -> int:
     try:
-        return int(sess.run(["du", "-sb", sess.s.remote_data_dir]).split()[0])
+        return int(sess.run(["du", "-sb", sess.s.data_dir]).split()[0])
     except Exception:
         return 0
 
@@ -557,7 +519,7 @@ def _upload_idle(sess: Session, path: str, cutoff_s: float) -> bool:
     file hasn't been written to since the cutoff either."""
     for candidate in (path, path + ".tmp"):
         try:
-            if (sess.sftp.stat(_remote(sess, candidate)).st_mtime or 0) >= cutoff_s:
+            if (sess.fs.stat(_remote(sess, candidate)).st_mtime or 0) >= cutoff_s:
                 return False
         except IOError:
             pass
@@ -597,11 +559,11 @@ def untracked_files(sess: Session, progress: Callable[[str], None]) -> List[Dict
     bookmark, export, import) belong to Mattermost and are never looked at."""
     import stat as st
     known, cutoff, out = _known_paths(sess), (_now_ms(sess) - STALE_MS) / 1000, []
-    root = sess.s.remote_data_dir.rstrip("/")
+    root = sess.s.data_dir.rstrip("/")
     seen = [0, 0]  # files walked, files a database row points at
 
     def walk(rel):
-        for a in sess.sftp.listdir_attr(f"{root}/{rel}"):
+        for a in sess.fs.listdir_attr(f"{root}/{rel}"):
             child = f"{rel}/{a.filename}"
             if st.S_ISDIR(a.st_mode):
                 walk(child)
@@ -612,7 +574,7 @@ def untracked_files(sess: Session, progress: Callable[[str], None]) -> List[Dict
                 elif (a.st_mtime or 0) < cutoff:
                     out.append({"id": child, "name": a.filename, "paths": [child], "size": a.st_size})
 
-    for a in sorted(sess.sftp.listdir_attr(root), key=lambda a: a.filename):
+    for a in sorted(sess.fs.listdir_attr(root), key=lambda a: a.filename):
         if st.S_ISDIR(a.st_mode) and len(a.filename) == 8 and a.filename.isdigit():
             progress(f"Checking {a.filename}/ for untracked files...")
             walk(a.filename)
@@ -696,7 +658,7 @@ def still_eligible(sess: Session, item: Dict) -> bool:
         if _path_known(sess, item["id"]):
             return False
         try:
-            return (sess.sftp.stat(_remote(sess, item["id"])).st_mtime or 0) < (_now_ms(sess) - STALE_MS) / 1000
+            return (sess.fs.stat(_remote(sess, item["id"])).st_mtime or 0) < (_now_ms(sess) - STALE_MS) / 1000
         except IOError:
             return False
     if kind == "emoji":
@@ -723,7 +685,7 @@ def _remote(sess: Session, rel: str) -> str:
     clean = posixpath.normpath(rel.lstrip("/"))
     if clean in ("", ".") or clean == ".." or clean.startswith("../"):
         raise IOError(f"Refusing a path outside the data directory: {rel!r}")
-    return sess.s.remote_data_dir.rstrip("/") + "/" + clean
+    return sess.s.data_dir.rstrip("/") + "/" + clean
 
 
 def measure_files(sess: Session, paths: List[str]):
@@ -731,7 +693,7 @@ def measure_files(sess: Session, paths: List[str]):
     total, missing = 0, 0
     for rel in paths:
         try:
-            total += sess.sftp.stat(_remote(sess, rel)).st_size
+            total += sess.fs.stat(_remote(sess, rel)).st_size
         except IOError:
             missing += 1
     return total, missing
@@ -742,7 +704,7 @@ def existing_sizes(sess: Session, paths: List[str]) -> Dict[str, int]:
     out = {}
     for rel in paths:
         try:
-            out[rel] = sess.sftp.stat(_remote(sess, rel)).st_size
+            out[rel] = sess.fs.stat(_remote(sess, rel)).st_size
         except IOError:
             pass
     return out
@@ -788,11 +750,11 @@ def delete_files(sess: Session, paths: List[str]) -> int:
             continue
         try:
             full = _remote(sess, rel)
-            size = sess.sftp.stat(full).st_size
+            size = sess.fs.stat(full).st_size
         except IOError:
             continue
         try:
-            sess.sftp.remove(full)
+            sess.fs.remove(full)
             freed += size
         except Exception as e:
             sess.error(f"Failed to remove {full}: {e}")
@@ -1060,19 +1022,16 @@ def print_summary_table(items: List[Dict], mode: str, reclaimed: int, total_stor
 
 
 def main():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s",
-                        handlers=[logging.FileHandler("binday.log", mode="w"), logging.StreamHandler(sys.stdout)])
+                        handlers=[logging.FileHandler(LOG_DIR / "cli.log", mode="w"), logging.StreamHandler(sys.stdout)])
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mm-server", default=None)
-    ap.add_argument("--mm-token", default=None)
+    env = Settings.from_env()
+    ap.add_argument("--data-dir", default=env.data_dir, help="Mattermost's data directory as mounted here (env BINDAY_DATA_DIR)")
+    ap.add_argument("--pg-dsn", default=env.pg, help="libpq DSN or postgres:// URL (env BINDAY_DATABASE_URL)")
+    ap.add_argument("--mm-server", default=env.mm_server, help="only without mmctl local mode (env BINDAY_MM_URL)")
+    ap.add_argument("--mm-token", default=env.mm_token, help="(env BINDAY_MM_TOKEN)")
     ap.add_argument("--mm-profile", default="local")
-    ap.add_argument("--mm-container", default="mattermost", help="Docker container running Mattermost/mmctl")
-    ap.add_argument("--ssh", required=True, help="user@host[:port]")
-    ap.add_argument("--ssh-password", default=None, help="omit to use SSH keys / agent")
-    ap.add_argument("--ssh-key", default=None, help="private key file (default: ~/.ssh keys and agent)")
-    ap.add_argument("--pg-dsn", required=True)
-    ap.add_argument("--db-via-ssh", action="store_true", help="tunnel the Postgres connection through SSH")
-    ap.add_argument("--remote-data-dir", required=True)
     ap.add_argument("--purge-archived-channels", action="store_true")
     ap.add_argument("--purge-deactivated-users", action="store_true")
     ap.add_argument("--purge-db-orphans", action="store_true")
@@ -1097,10 +1056,10 @@ def main():
 
     mode = "EXECUTE" if args.execute else "DRY-RUN"
     print(f"Starting... Mode: {mode}")
-    sess = Session(Settings(ssh=args.ssh, ssh_password=args.ssh_password, ssh_key=args.ssh_key,
-                            pg=psycopg2.extensions.parse_dsn(args.pg_dsn), db_via_ssh=args.db_via_ssh,
-                            remote_data_dir=args.remote_data_dir, container=args.mm_container,
-                            mm_server=args.mm_server, mm_token=args.mm_token, mm_profile=args.mm_profile))
+    if not args.pg_dsn:
+        ap.error("no database: pass --pg-dsn or set BINDAY_DATABASE_URL")
+    sess = Session(Settings(data_dir=args.data_dir, pg=args.pg_dsn, mm_server=args.mm_server,
+                            mm_token=args.mm_token, mm_profile=args.mm_profile))
     try:
         if "channel" in kinds and channel_deletion_enabled(sess) is not True:
             logger.error("ServiceSettings.EnableAPIChannelDeletion is false or couldn't be read, so archived channels can't be deleted.")
@@ -1128,7 +1087,7 @@ def main():
         sess.close()
     print_summary_table(items, mode, reclaimed, total)
     if sess.errors:
-        print(f"{len(sess.errors)} error(s) occurred - see binday.log")
+        print(f"{len(sess.errors)} error(s) occurred - see {LOG_DIR / 'cli.log'}")
         sys.exit(1)
 
 

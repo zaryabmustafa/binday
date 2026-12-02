@@ -1,6 +1,7 @@
 """Self-check for app.py's core: run `python test_app.py`. No server needed (fakes stand in)."""
-import socket
-import threading
+import os
+import stat
+import tempfile
 
 import app
 
@@ -11,29 +12,22 @@ def test_format_bytes():
     assert app.format_bytes(3.9 * 1024 ** 3) == "3.90 GB"
 
 
-def test_tunnel_roundtrip():
-    """start_tunnel forwards bytes both ways through whatever the transport's channel connects to."""
-    echo = socket.socket()
-    echo.bind(("127.0.0.1", 0))
-    echo.listen(1)
-
-    def serve():
-        c, _ = echo.accept()
-        c.sendall(c.recv(1024).upper())
-        c.close()
-
-    threading.Thread(target=serve, daemon=True).start()
-
-    class FakeTransport:  # stands in for paramiko: the "SSH channel" is a plain socket to the echo server
-        def open_channel(self, kind, dest, src):
-            assert kind == "direct-tcpip" and dest == ("db.internal", 5432)
-            return socket.create_connection(echo.getsockname())
-
-    srv = app.start_tunnel(FakeTransport(), "db.internal", 5432)
-    with socket.create_connection(srv.getsockname(), timeout=5) as c:
-        c.sendall(b"select 1")
-        assert c.recv(1024) == b"SELECT 1"
-    srv.close()
+def test_local_fs_lists_like_sftp():
+    """The untracked-file walk sees files and folders with sizes; a symlink is neither, so it is never followed."""
+    with tempfile.TemporaryDirectory() as d:
+        os.mkdir(os.path.join(d, "20240101"))
+        with open(os.path.join(d, "20240101", "a.bin"), "wb") as f:
+            f.write(b"12345")
+        try:
+            os.symlink(os.path.join(d, "20240101"), os.path.join(d, "link"))
+        except OSError:
+            pass  # no symlink rights (Windows without developer mode)
+        by_name = {a.filename: a for a in app.LocalFS.listdir_attr(d)}
+        assert stat.S_ISDIR(by_name["20240101"].st_mode)
+        if "link" in by_name:
+            assert not stat.S_ISDIR(by_name["link"].st_mode) and not stat.S_ISREG(by_name["link"].st_mode)
+        (f,) = app.LocalFS.listdir_attr(os.path.join(d, "20240101"))
+        assert f.filename == "a.bin" and f.st_size == 5 and stat.S_ISREG(f.st_mode)
 
 
 class FakeSession:
@@ -43,13 +37,13 @@ class FakeSession:
         self.disk = {}                       # path -> size
         self.removed, self.mmctl_calls, self.sql = [], [], []
         self.errors = []
-        self.s = app.Settings(ssh="x", remote_data_dir="/data", pg={})
-        self.sftp = self
+        self.s = app.Settings(data_dir="/data")
+        self.fs = self
         self.cur = self
         self._rows = []
         self.rowcount = 0
 
-    # sftp
+    # files
     def stat(self, path):
         if path not in self.disk:
             raise IOError(path)

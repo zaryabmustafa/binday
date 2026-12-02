@@ -165,12 +165,12 @@ def main():
         psql(f"UPDATE uploadsessions SET createat = {now - age} WHERE id = '{us['id']}'")
         uploads[name] = {"id": us["id"], "path": psql(f"SELECT path FROM uploadsessions WHERE id = '{us['id']}'")}
         if age:  # Binday also wants the partial file idle for a week (sessions have no update time)
-            sh("docker", "exec", "mm-purge-test-server-1", "sh", "-c",
-               f"touch -d '@{(now - age) // 1000}' '/opt/mattermost/data/{uploads[name]['path']}'")
+            sh("docker", "exec", "mm-purge-test-binday-1", "sh", "-c",
+               f"touch -d '@{(now - age) // 1000}' '/mattermost/data/{uploads[name]['path']}'")
     seed["uploads"] = uploads
     # untracked files in a dated folder: one untouched for days (goes), one fresh (stays)
-    sh("docker", "exec", "mm-purge-test-server-1", "sh", "-c",
-       "d=/opt/mattermost/data/20200101/teams/stray && mkdir -p $d && head -c 120000 /dev/urandom > $d/old.bin && "
+    sh("docker", "exec", "mm-purge-test-binday-1", "sh", "-c",
+       "d=/mattermost/data/20200101/teams/stray && mkdir -p $d && head -c 120000 /dev/urandom > $d/old.bin && "
        "touch -d '2020-01-02 00:00' $d/old.bin && head -c 1000 /dev/urandom > $d/fresh.bin")
     seed["untracked"] = {"old": "20200101/teams/stray/old.bin", "fresh": "20200101/teams/stray/fresh.bin"}
     # a deleted custom emoji: Mattermost keeps its image as image_deleted

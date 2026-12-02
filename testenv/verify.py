@@ -4,7 +4,7 @@
     python testenv/verify.py --post [--kept NAME]  after purging: targets gone, keepers intact
                                                    (--kept payroll-2023 if you unticked it in the app)
 
-Checks rows in Postgres and files on disk (inside the SSH stand-in). Exits 1 on any failure.
+Checks rows in Postgres and files on disk (inside the Binday container). Exits 1 on any failure.
 """
 import json
 import subprocess
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 SEED = Path(__file__).parent / ".seed.json"
-DATA = "/opt/mattermost/data"
+DATA = "/mattermost/data"
 
 
 def sh(*cmd) -> subprocess.CompletedProcess:
@@ -33,7 +33,7 @@ def on_disk(paths) -> int:
     if not paths:
         return 0
     script = "n=0; for p in \"$@\"; do [ -e \"" + DATA + "/$p\" ] && n=$((n+1)); done; echo $n"
-    return int(sh("docker", "exec", "mm-purge-test-server-1", "sh", "-c", script, "_", *paths).stdout.strip())
+    return int(sh("docker", "exec", "mm-purge-test-binday-1", "sh", "-c", script, "_", *paths).stdout.strip())
 
 
 def paths_for(file_ids) -> list:
@@ -108,7 +108,7 @@ def main():
             expect("DM with a disabled bot: messages (kept)",
                    min(int(psql(f"SELECT count(*) FROM posts WHERE channelid = '{seed['bot_dm']['id']}' AND type = ''")), 1), 1)
             expect("deleted message sharing a live file: row (left alone)", rows("posts", [seed["shared_deleted"]["post_id"]]), 1)
-        avatars = sh("docker", "exec", "mm-purge-test-server-1", "sh", "-c", f"ls {DATA}/users/*/profile.png | wc -l").stdout.strip()
+        avatars = sh("docker", "exec", "mm-purge-test-binday-1", "sh", "-c", f"ls {DATA}/users/*/profile.png | wc -l").stdout.strip()
         expect("profile images untouched", int(avatars or 0) > 0, True)
 
     for ok, label, actual, wanted in checks:

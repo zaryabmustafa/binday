@@ -101,6 +101,10 @@ class LocalFS:
     remove = staticmethod(os.remove)
 
     @staticmethod
+    def removable(path):
+        return os.access(os.path.dirname(path), os.W_OK | os.X_OK)
+
+    @staticmethod
     def listdir_attr(path):
         out = []
         for e in os.scandir(path):
@@ -357,8 +361,9 @@ def abandoned_uploads(sess: Session) -> List[Dict]:
     for upload_id, name, path in rows:
         if path and _upload_idle(sess, path, cutoff):
             # incomplete parts may be written as <path>.tmp (model.IncompleteUploadSuffix): use whichever exists
-            on_disk = list(existing_sizes(sess, [path, path + ".tmp"])) or [path]
-            out.append({"id": upload_id, "name": name, "paths": on_disk})
+            on_disk = list(existing_sizes(sess, [path, path + ".tmp"]))
+            if on_disk:  # nothing on disk frees nothing, and may mean the wrong data directory: leave the row
+                out.append({"id": upload_id, "name": name, "paths": on_disk})
     return out
 
 
@@ -439,6 +444,18 @@ def check_untracked_sane(walked: int, matched: int, untracked: int) -> None:
                            "The data directory may not be the one Mattermost uses; untracked files were not collected.")
 
 
+def check_orphans_sane(sess: Session, orphans: int) -> None:
+    """Refuse when most attached files look orphaned: that means the Posts table isn't all there
+    (a database still being restored, the wrong schema), not that the files are junk."""
+    # ponytail: same fixed 50% / 20-file threshold as check_untracked_sane
+    f = "fileinfo"
+    sess.cur.execute(f"SELECT count(*) FROM {sess.q(f)} WHERE {sess.col(f, 'PostId')} <> ''")
+    attached = sess.cur.fetchone()[0]
+    if attached >= 20 and orphans > attached // 2:
+        raise RuntimeError(f"{orphans:,} of {attached:,} attached files have no message. The database may be incomplete "
+                           "(still being restored?); orphaned files were not collected.")
+
+
 def deleted_emoji_images(sess: Session) -> List[Dict]:
     if "emoji" not in sess.t:
         return []
@@ -470,8 +487,8 @@ def still_eligible(sess: Session, item: Dict) -> bool:
         now = _now_ms(sess)
         sess.cur.execute(f"SELECT 1 FROM {sess.q(u)} us WHERE us.{sess.col(u, 'Id')} = %s AND {_abandoned_sql(sess)}",
                          (item["id"], now - UPLOAD_STALE_MS))
-        return sess.cur.fetchone() is not None and all(_upload_idle(sess, p, (now - UPLOAD_STALE_MS) / 1000)
-                                                       for p in item["paths"] if not p.endswith(".tmp"))
+        return sess.cur.fetchone() is not None and all(_upload_idle(sess, p.removesuffix(".tmp"), (now - UPLOAD_STALE_MS) / 1000)
+                                                       for p in item["paths"])
     if kind == "untracked":
         if _path_known(sess, item["id"]):
             return False
@@ -540,17 +557,18 @@ def _multi_paths(sess: Session) -> Set[str]:
 
 
 SHARED_FILES = "Kept: another message still uses its files"
+NO_ACCESS = "Permission denied, Binday can't write to the folder"
 
 
-def delete_files(sess: Session, paths: List[str], own_ids: Sequence[str] = ()) -> int:
-    """Delete files; returns bytes freed. Missing files are ignored, other failures recorded.
-    A file another live FileInfo row still uses is left in place."""
+def _locked(sess: Session, paths: Sequence[str]) -> List[str]:
+    """Which of these paths Binday may not remove (deleting needs write access to the file's folder)."""
+    return [p for p in paths if not sess.fs.removable(_remote(sess, p))]
+
+
+def _remove(sess: Session, paths: Sequence[str]) -> int:
+    """Remove files; returns bytes freed. Missing files are ignored, other failures recorded."""
     freed = 0
-    in_use = _paths_in_use(sess, paths, own_ids)
     for rel in paths:
-        if rel in in_use:
-            logger.warning(f"Kept {rel}: another file record still uses it")
-            continue
         try:
             full = _remote(sess, rel)
             size = sess.fs.stat(full).st_size
@@ -564,21 +582,45 @@ def delete_files(sess: Session, paths: List[str], own_ids: Sequence[str] = ()) -
     return freed
 
 
+def delete_files(sess: Session, paths: List[str]) -> int:
+    """_remove(), leaving in place any file another live FileInfo row still uses."""
+    in_use = _paths_in_use(sess, paths)
+    for rel in sorted(in_use):
+        logger.warning(f"Kept {rel}: another file record still uses it")
+    return _remove(sess, [p for p in paths if p not in in_use])
+
+
 def prune(sess: Session, it: Dict) -> int:
     """Remove the attachments of a channel, DM or deleted message, keeping every message.
     Each FileInfo row is marked deleted first (Mattermost then stops showing it: no broken card),
-    then its files go. A file another record still uses keeps its row and its file."""
-    own = [fid for fid, _ in it["files"]]
-    in_use = _paths_in_use(sess, it["paths"], own)
-    files = [(fid, ps) for fid, ps in it["files"] if not in_use.intersection(ps)]
-    if not files:
-        raise RuntimeError(SHARED_FILES)
-    if len(files) < len(it["files"]):
-        logger.warning(f"Kept {len(it['files']) - len(files)} file(s) of {it['label']}: another record still uses them")
+    then its files go. If a file can't be removed its row is shown again: an attachment only
+    disappears when its file does. A file another record still uses keeps its row and its file."""
     f = "fileinfo"
-    sess.cur.execute(f"UPDATE {sess.q(f)} SET {sess.col(f, 'DeleteAt')} = (extract(epoch from clock_timestamp()) * 1000)::bigint "
-                     f"WHERE {sess.col(f, 'Id')} = ANY(%s) AND {sess.col(f, 'DeleteAt')} = 0", ([fid for fid, _ in files],))
-    return delete_files(sess, [p for _, ps in files for p in ps], own)
+    own = [fid for fid, _ in it["files"]]
+    files, _ = _on_disk(sess, it["files"])
+    in_use = _paths_in_use(sess, [p for _, ps in files for p in ps], own)
+    free = [(fid, ps) for fid, ps in files if not in_use.intersection(ps)]
+    if not free:
+        raise RuntimeError(SHARED_FILES)
+    if len(free) < len(files):
+        logger.warning(f"Kept {len(files) - len(free)} file(s) of {it['label']}: another record still uses them")
+    todo = [(fid, ps) for fid, ps in free if not _locked(sess, ps)]
+    if len(todo) < len(free):
+        sess.error(f"{it['label']}: {len(free) - len(todo)} attachment(s) kept: {NO_ACCESS}")
+    freed = 0
+    for b in range(0, len(todo), 100):  # small steps: a crash or a lost database leaves at most 100 rows hidden early
+        step = todo[b:b + 100]
+        sess.cur.execute(f"UPDATE {sess.q(f)} SET {sess.col(f, 'DeleteAt')} = (extract(epoch from clock_timestamp()) * 1000)::bigint "
+                         f"WHERE {sess.col(f, 'Id')} = ANY(%s) AND {sess.col(f, 'DeleteAt')} = 0 RETURNING {sess.col(f, 'Id')}",
+                         ([fid for fid, _ in step],))
+        hidden = {r[0] for r in sess.cur.fetchall()}  # not the rows that were already hidden: those stay so
+        try:
+            freed += _remove(sess, [p for _, ps in step for p in ps])
+        finally:
+            kept = [fid for fid, ps in step if fid in hidden and existing_sizes(sess, ps[:1])]
+            if kept:
+                sess.cur.execute(f"UPDATE {sess.q(f)} SET {sess.col(f, 'DeleteAt')} = 0 WHERE {sess.col(f, 'Id')} = ANY(%s)", (kept,))
+    return freed
 
 
 # --------------------------------------------------------------------------- scan / apply
@@ -644,9 +686,17 @@ def scan(sess: Session, kinds: Set[str], progress: Callable[[str], None] = lambd
 
     if "orphan" in kinds and not full():
         progress("Finding orphaned files...")
-        for o in db_orphans(sess):
+        found = db_orphans(sess)
+        try:
+            check_orphans_sane(sess, len(found))
+        except RuntimeError as e:  # refused: report it, keep the rest of the scan
+            sess.error(str(e))
+            found = []
+        for o in found:
             if full(): break
-            add("orphan", o["id"], o["name"] or o["id"], "Orphaned files", o["paths"])
+            sizes = existing_sizes(sess, o["paths"])
+            if sizes:  # nothing on disk frees nothing, and may mean the wrong data directory: leave the row
+                add("orphan", o["id"], o["name"] or o["id"], "Orphaned files", list(sizes), size=sum(sizes.values()))
 
     if "upload" in kinds and not full():
         progress("Finding abandoned uploads...")
@@ -698,8 +748,13 @@ def apply(sess: Session, items: List[Dict],
             if not still_eligible(sess, it):
                 status = "skipped"
                 logger.warning(f"Skipped {it['kind']} {it['id']}: changed since scan")
+            elif not existing_sizes(sess, it["paths"]):
+                status = "skipped"  # its records stay too: without the files there's nothing to free
+                logger.warning(f"Skipped {it['kind']} {it['id']}: its files are no longer in the data directory")
             elif it["kind"] in PRUNE:
                 item_freed = prune(sess, it)
+            elif _locked(sess, it["paths"]):
+                raise RuntimeError(NO_ACCESS)  # before any row goes
             elif it["kind"] == "orphan":
                 f = "fileinfo"
                 sess.cur.execute(f"DELETE FROM {sess.q(f)} fi WHERE fi.{sess.col(f, 'Id')} = %s "
@@ -710,8 +765,9 @@ def apply(sess: Session, items: List[Dict],
                     status = "skipped"
             elif it["kind"] == "upload":
                 item_freed = delete_files(sess, it["paths"])
-                u = "uploadsessions"
-                sess.cur.execute(f"DELETE FROM {sess.q(u)} WHERE {sess.col(u, 'Id')} = %s", (it["id"],))
+                if not existing_sizes(sess, it["paths"]):  # the row is the only trace of a file that's still there
+                    u = "uploadsessions"
+                    sess.cur.execute(f"DELETE FROM {sess.q(u)} WHERE {sess.col(u, 'Id')} = %s", (it["id"],))
             else:  # untracked, emoji
                 item_freed = delete_files(sess, it["paths"])
         except Exception as e:
@@ -722,6 +778,9 @@ def apply(sess: Session, items: List[Dict],
         freed += item_freed
         deleted += status == "deleted"
         skipped += status == "skipped"
+        if status != "skipped":
+            logger.info(f"{'Removed' if status == 'deleted' else 'Failed, partly removed' if item_freed else 'Failed, nothing removed'}: "
+                        f"{KIND_LABELS[it['kind']]}: {it['label']} ({it['id']}), {len(it['paths'])} files planned, {format_bytes(item_freed)} freed")
         if on_item:
             on_item(it, status, item_freed, new_errors)
     progress(n, n, "")
@@ -775,6 +834,9 @@ def main():
     print(f"Starting... Mode: {mode}")
     if not args.pg_dsn:
         ap.error("no database: pass --pg-dsn or set BINDAY_DATABASE_URL")
+    problem = next((r for r in test_files(Settings(data_dir=args.data_dir)) if r[0] is False), None) if args.execute else None
+    if problem:
+        ap.error(f"{problem[1]}: {problem[2]}. Nothing was changed.")
     sess = Session(Settings(data_dir=args.data_dir, pg=args.pg_dsn))
     try:
         items = collectable(scan(sess, kinds, progress=lambda m: print(".", end="", flush=True), limit=args.limit))

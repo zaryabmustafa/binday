@@ -46,8 +46,11 @@ Every bin was checked against Mattermost 12.1's source and on a real test server
 - **Each item is checked again right before its files are removed.** If a channel was unarchived, a user reactivated or a message restored after the scan, that item is skipped.
 - **The record goes first.** An attachment's `FileInfo` row is marked deleted before its files are removed, so Mattermost never shows a card for a file that's gone (once its cache expires). An orphan's row is deleted only if it's still an orphan at that moment, and its files only after that.
 - **Shared files and the data directory are protected.** Before removing any file Binday checks that no other live file record still points at it (plugins can copy a record and keep its files), and such a file keeps both its record and its file. Any path that would leave the data directory is refused.
+- **Restoring an old version doesn't restore files.** If someone restores an earlier version of an edited message whose files were removed, Mattermost shows the attachment again, but opening it returns "not found".
 - **Audit stubs stay.** Messages scrubbed by content flagging or burn-on-read keep a deleted stub on purpose; the deleted-messages bin leaves their files.
 - **A finished upload is never an abandoned one.** An upload session whose file became an attachment is left alone, even if its session row lingered.
+- **An attachment only disappears when its file does.** If a file can't be removed, its record is shown again. Orphan and upload records are only removed when their files are found in the data directory, so a wrong mount changes nothing.
+- **It refuses when the numbers look wrong.** If most attached files look orphaned (a database still being restored) or most files look untracked (the wrong data directory), that bin is refused and the scan says why.
 - **Ages come from the database clock**, not the container's, so a wrong clock can't shrink the one-day and one-week guards.
 - **One tab at a time.** Every browser tab shows the same Binday. The newest tab drives it and the others say so, so two people can't run a cleanup at once. A scan or cleanup keeps running on the server if the tab closes.
 - **A password, and only on this server.** Binday won't open without `BINDAY_PASSWORD`, and `compose.binday.yml` publishes it on `127.0.0.1` only, so you reach it through an SSH tunnel.

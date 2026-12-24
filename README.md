@@ -10,7 +10,7 @@
   <a href="https://github.com/zaryabmustafa/binday/actions/workflows/image.yml"><img src="https://img.shields.io/github/actions/workflow/status/zaryabmustafa/binday/image.yml?style=flat&labelColor=1E325C&label=image&logo=docker&logoColor=white" alt="Image build status"></a>
   <br>
   <img src="https://img.shields.io/badge/Docker-web%20app-1C58D9?style=flat&labelColor=1E325C" alt="A web app that runs in Docker">
-  <img src="https://img.shields.io/badge/Mattermost-Team%20Edition%20%2B%20Enterprise-1C58D9?style=flat&labelColor=1E325C" alt="Works with Mattermost Team Edition and Enterprise">
+  <img src="https://img.shields.io/badge/Mattermost-Team%20Edition-1C58D9?style=flat&labelColor=1E325C" alt="Made for Mattermost Team Edition">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/zaryabmustafa/binday?style=flat&labelColor=1E325C&color=1C58D9" alt="MIT license"></a>
 </p>
 
@@ -64,7 +64,7 @@ Mattermost's data retention is an Enterprise feature, so on **Team Edition** the
 
 ### You need
 
-- A Mattermost server running in **Docker** (any edition), with **PostgreSQL**. The steps below use the [official Mattermost Docker setup](https://github.com/mattermost/docker); any other compose file works the same way.
+- A Mattermost **Team Edition** server running in **Docker**, with **PostgreSQL**. The steps below use the [official Mattermost Docker setup](https://github.com/mattermost/docker); any other compose file works the same way.
 - A recent **backup** of the data directory (and of the database, since Binday updates file records). Removed files are gone for good.
 
 ### Install
@@ -144,7 +144,7 @@ Binday removes files for good, so it's built to make mistakes hard:
 - **Each item is checked again right before removal.** If a channel was unarchived, a user reactivated or a message restored after the scan, that item is skipped.
 - **No broken attachments.** For channels, DMs and deleted messages, Binday first marks each attachment's file record deleted, so Mattermost stops showing it on the message and in file search, and then removes the files.
 - **Shared files stay.** A file that another live file record still uses (plugins can copy a record and keep its files) is never removed. Paths that would leave the data directory are refused.
-- **Nothing is hidden.** Every skipped or failed item is listed with its cause and the next step, and every run is logged.
+- **Nothing is hidden.** Every skipped or failed item is listed with its cause and the next step, and the log records every item: removed, kept or failed. An attachment whose file can't be removed stays visible in Mattermost.
 - **Uploads in drafts are safe.** Files not yet attached to a message are never treated as orphans, uploads untouched for less than a week and stray files younger than a day are left alone, and the untracked-files bin is off until you tick it. It refuses to run if most attachment files look untracked, which means the data directory doesn't match the database.
 - **Mattermost's own folders are never touched.** Avatars, team icons, branding, emoji in use, plugins, exports and imports stay. The untracked-files check only looks in the dated attachment folders.
 
@@ -184,8 +184,10 @@ No. Binday talks only to your Mattermost and its database, and the page loads no
 
 ## Limitations
 
+- Made for and tested on Team Edition. Don't use it on an Enterprise server with content flagging, legal hold or data retention: it doesn't know about them, and could remove files of a message that is under review.
 - Mattermost must use PostgreSQL. The image runs on x86-64 and ARM64 (arm64) servers.
 - Binday frees disk space, not database space. It never deletes messages, channels, users or edit history.
+- Removed files don't come back with an old version. If someone restores an earlier version of an edited message whose files Binday removed, the attachment shows again but opening it returns "not found".
 - Every bin except archived channels and DMs is reviewed as one all-or-nothing row, not item by item.
 - Binday's web page has its own password but no user accounts. Keep it on `127.0.0.1` behind an SSH tunnel, or put it behind your own HTTPS proxy.
 

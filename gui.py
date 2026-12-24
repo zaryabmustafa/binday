@@ -714,7 +714,7 @@ class PurgeApp:
             self.scan_done_kinds = set(kinds)
             self.scan_msg = f"Dry run finished {time.strftime('%H:%M')}"
             if self.sess.errors:
-                self.scan_msg += f" · {self.sess.errors[-1]}"
+                self.scan_msg += f" · {' · '.join(self.sess.errors)}"
             self._build_rows()
             self.max_step = 2
         except Stopped:
@@ -1091,7 +1091,7 @@ class PurgeApp:
         body = ft.Column([ft.Row([table(["Plan", "Item", "What happened", "What to do"], rows)])], scroll=ft.ScrollMode.AUTO) if rows else \
             ft.Container(T("No problems. Everything in the plan was collected.", color=INK2), padding=16)
         blocks = [load, filters, panel(body, padding=0)]
-        return screen(head, blocks, scroll=True, left=[note(ft.Icons.DESCRIPTION_OUTLINED, f"Full details for every item are in the log, {LOG_SHOWN}")],
+        return screen(head, blocks, scroll=True, left=[note(ft.Icons.DESCRIPTION_OUTLINED, f"What was removed, kept and failed is in the log, {LOG_SHOWN}")],
                       right=[btn("Open log", ft.Icons.DESCRIPTION_OUTLINED, self._show_log, "outline"),
                              btn("Scan again", ft.Icons.RADAR_ROUNDED, self._scan_again)])
 

@@ -1,4 +1,5 @@
 """Self-check for app.py's core: run `python test_app.py`. No server needed (fakes stand in)."""
+import logging
 import os
 import stat
 import tempfile
@@ -42,8 +43,13 @@ class FakeSession:
         self.cur = self
         self._rows = []
         self.rowcount = 0
+        self.stuck, self.locked = set(), set()  # paths whose remove() fails; paths Binday has no access to
+        self.hidden = set()                     # FileInfo ids marked deleted
 
     # files
+    def removable(self, path):
+        return path not in self.locked
+
     def stat(self, path):
         if path not in self.disk:
             raise IOError(path)
@@ -51,6 +57,8 @@ class FakeSession:
         return St()
 
     def remove(self, path):
+        if path in self.stuck:
+            raise OSError("I/O error")
         del self.disk[path]
         self.removed.append(path)
 
@@ -68,6 +76,11 @@ class FakeSession:
         self._rows = []
         hit = bool(params) and isinstance(params[0], str) and params[0] in self.eligible
         self.rowcount = 1 if sql.startswith("DELETE") and hit else 0
+        if sql.startswith("UPDATE fileinfo SET DeleteAt = 0"):
+            self.hidden -= set(params[0])
+        elif sql.startswith("UPDATE fileinfo"):
+            self._rows = [(i,) for i in params[0] if i not in self.hidden]
+            self.hidden |= set(params[0])
 
     def fetchone(self):
         return (1,) if self._last and isinstance(self._last[0], str) and self._last[0] in self.eligible else None
@@ -232,6 +245,77 @@ def test_orphan_row_goes_before_its_files():
     finally:
         app.still_eligible = real
     assert res["skipped"] == 1 and sess.disk == {"/data/c/1": 100}, (res, sess.disk)
+
+
+def test_attachment_stays_visible_when_its_file_does():
+    """A file that can't be removed keeps its attachment in Mattermost; a row that was already hidden stays hidden."""
+    sess = FakeSession(eligible={"ch1"})
+    sess.disk = {f"/data/a/{i}": 10 for i in range(4)}
+    sess.stuck, sess.locked, sess.hidden = {"/data/a/1", "/data/a/3"}, {"/data/a/2"}, {"ch1-f3"}
+    paths = [f"a/{i}" for i in range(4)]
+    seen = []
+    app.apply(sess, [{"kind": "channel", "id": "ch1", "label": "c", "paths": paths, "files": f("ch1", *paths)}],
+              on_item=lambda it, st, freed, errs: seen.append((st, freed)))
+    assert seen == [("failed", 10)] and "/data/a/0" not in sess.disk and len(sess.disk) == 3, (seen, sess.disk)
+    assert sess.hidden == {"ch1-f0", "ch1-f3"}, sess.hidden
+
+
+def test_no_row_goes_without_its_files():
+    """Wrong data directory (nothing found) or no access: orphan and upload rows stay."""
+    items = [{"kind": "orphan", "id": "fi1", "label": "o", "paths": ["c/1"]}, {"kind": "upload", "id": "u1", "label": "u", "paths": ["u/1"]}]
+    for disk, locked, stuck, want in (({}, set(), set(), ["skipped", "skipped"]),
+                                      ({"/data/c/1": 1, "/data/u/1": 1}, {"/data/c/1", "/data/u/1"}, set(), ["failed", "failed"]),
+                                      ({"/data/u/1": 1}, set(), {"/data/u/1"}, ["skipped", "failed"])):
+        sess = FakeSession(eligible={"fi1", "u1"})
+        sess.disk, sess.locked, sess.stuck = dict(disk), locked, stuck
+        seen = []
+        app.apply(sess, items, on_item=lambda it, st, freed, errs: seen.append(st))
+        assert seen == want and sess.disk == disk, (seen, sess.disk)
+        assert not [s for s, _ in sess.sql if s.startswith("DELETE")], sess.sql
+
+
+def test_resumed_tmp_upload_is_not_idle():
+    sess = FakeSession(eligible={"u1"})
+    real, app._upload_idle = app._upload_idle, lambda s, path, cutoff: path != "u/1"  # u/1 was written to just now
+    try:
+        sess.t = {k: k for k in ("uploadsessions", "fileinfo")}
+        assert not app.still_eligible(sess, {"kind": "upload", "id": "u1", "paths": ["u/1.tmp"]})
+    finally:
+        app._upload_idle = real
+
+
+def test_orphans_sanity_check():
+    """Most files without a message means an incomplete database: the scan refuses the bin and says so."""
+    class Cur(FakeSession):
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            if sql.startswith("SELECT fi.Id, fi.Name"):
+                self._rows = [(f"fi{i}", "n", "c/1", "", "") for i in range(self.orphans)]
+
+        def fetchone(self):
+            return (40,)  # attached files
+    for orphans, offered in ((40, 0), (21, 0), (20, 20)):
+        sess = Cur(eligible=set())
+        sess.orphans, sess.disk = orphans, {"/data/c/1": 1}
+        items = app.scan(sess, {"orphan"})
+        assert len(items) == offered and bool(sess.errors) == (not offered), (orphans, len(items), sess.errors)
+
+
+def test_log_records_what_was_removed():
+    lines = []
+    h = logging.Handler()
+    h.emit = lambda r: lines.append(r.getMessage())
+    level = app.logger.level
+    app.logger.addHandler(h)
+    app.logger.setLevel(logging.INFO)
+    try:
+        sess = FakeSession(eligible={"ch1"})
+        sess.disk = {"/data/a/1": 2048}
+        app.apply(sess, [{"kind": "channel", "id": "ch1", "label": "old", "paths": ["a/1"], "files": f("ch1", "a/1")}])
+    finally:
+        app.logger.removeHandler(h)
+        app.logger.setLevel(level)
+    assert any(l.startswith("Removed: Archived channel: old (ch1)") and "2.00 KB" in l for l in lines), lines
 
 
 def test_dm_bin_skips_bots():

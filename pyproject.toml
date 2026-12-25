@@ -7,6 +7,6 @@ requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = [
   "psycopg2-binary",
-  "flet==1.1.2",
-  "flet-web==1.1.2",
+  "flet==1.1.4",
+  "flet-web==1.1.4",
 ]
